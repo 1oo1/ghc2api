@@ -45,11 +45,20 @@ session_affinity_max_per_account: 5
 
 # 账号冷却时长，使用 Go duration 格式；必须大于 0，默认 2h。
 # 401、403 一次即冷却；429、5xx、网络错误与 session 获取失败连续第 3 次冷却（4xx 如 400、404 不计数）。
-# 402（额外预算用尽）一次即冷却，截止到主额度重置时刻（取不到时用本时长）；付款后在控制台手动解除冷却并刷新额度。
+# 收到上游 402 即进入冷却，截止到主额度重置时刻（取不到时用本时长）。请核对预算和账单状态，处理后可在控制台解除冷却并刷新额度。
 # 冷却期间账号不参与选择，指向它的会话绑定失效；冷却原因显示在管理控制台。
 # 冷却状态保存在缓存目录（cache/）中，重启后仍然生效，直到截止时间或手动解除。
 # 写成空值（account_cooldown: 即 YAML null）时按未设置处理，取 2h。
 account_cooldown: "2h"
+
+# 钉钉 402 通知默认关闭。启用时取消以下各行的注释，填写完整 HTTPS webhook 和加签密钥。
+# 每次新进入 402 冷却最多通知一次，只 @ 对应负责人。未映射的账号跳过。
+# 一个手机号可关联多个账号，每个账号只能有一个负责人。修改任一键后需重启。
+# dingding-robot:
+#   webhook: "https://oapi.dingtalk.com/robot/send?access_token=REPLACE_ME"
+#   secret: "REPLACE_ME"
+# dingding-user-ghcs:
+#   "+12025550123": [alice, bob]
 
 # 同时处理的生成请求数上限（chat completions、responses、messages），必须是大于等于 0 的整数，默认 32；0 表示不限制。
 # 写成空值（max_concurrent_requests: 即 YAML null）时按未设置处理，取 32。
@@ -82,4 +91,4 @@ models_cache_ttl: "2h"
 # 请求失败（非 429）时也会异步刷新该账号的额度，见 docs/quota-stats.md。
 quota_refresh_interval: "1h"
 
-# 配置文件不保存凭证值；仍建议将实际 config.yaml 权限设为 0600（chmod 600）。
+# 实际 config.yaml 含服务密钥，启用钉钉通知后还包含机器人 Webhook 和加签密钥。建议将文件权限设为 0600（chmod 600）。

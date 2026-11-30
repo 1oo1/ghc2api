@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"regexp"
 	"strconv"
@@ -49,6 +50,8 @@ var configFields = []configField{
 	}},
 	{"account_cooldown", true, func(a, b appConfig) bool { return a.AccountCooldown != b.AccountCooldown }},
 	{"max_concurrent_requests", true, func(a, b appConfig) bool { return a.MaxConcurrentRequests != b.MaxConcurrentRequests }},
+	{"dingding-robot", false, func(a, b appConfig) bool { return a.dingDingRobot != b.dingDingRobot }},
+	{"dingding-user-ghcs", false, func(a, b appConfig) bool { return !maps.Equal(a.dingDingMobiles, b.dingDingMobiles) }},
 }
 
 // changedFields 返回 hot 类别中 a 与 b 取值不同的字段名；结果永不为 nil。

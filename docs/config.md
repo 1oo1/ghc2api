@@ -49,12 +49,27 @@ quota_refresh_interval: "1h"  # Go duration，必须 >= 1m，默认 1h
 - 设置了 `management_key` 时，凭证目录不存在会自动创建（0700），允许 0 个账号启动。
 - `session_affinity: false` 时传给 Pool 的 `SessionAffinityTTL` 为 0；TTL 非法（含 `0s`、负值）启动失败。
 - `session_affinity_max_per_account` 是每个账号的有效会话绑定数上限（见 `session-affinity.md`），缺省为 `5`，`0` 表示不限制。负数、非整数（如 `abc`、`1.5`）与显式空值（`""`）启动失败，错误信息包含字段名 `session_affinity_max_per_account`。关闭 `session_affinity` 时该项不生效，但仍会校验。传给 Pool 的 `PoolConfig.SessionAffinityMaxPerAccount` 与之相同。
-- `account_cooldown` 是账号进入冷却后暂停参与选择的时长（规则见 `pool.md`「限流、错误计数与冷却」）。例外：402（额外预算用尽）冷却到主额度重置时刻，仅在取不到重置时间时使用 `account_cooldown`。缺省为 `2h`；无法解析、非正（如 `0s`、`-1m`）或显式空值（`""`）启动失败，错误信息包含字段名 `account_cooldown`。写成 YAML null（`account_cooldown:` 或 `account_cooldown: ~`，即只写键名、不写值）视为未设置，取 `2h`，与其他可选键一致。`appConfig.AccountCooldown`（`yaml:"-"`）为解析后的值，`poolConfig` 把它填入 `PoolConfig.AccountCooldown`。
+- `account_cooldown` 是账号进入冷却后暂停参与选择的时长（规则见 `pool.md`「限流、错误计数与冷却」）。例外：收到上游 402 时冷却到主额度重置时刻，仅在取不到重置时间时使用 `account_cooldown`。缺省为 `2h`；无法解析、非正（如 `0s`、`-1m`）或显式空值（`""`）启动失败，错误信息包含字段名 `account_cooldown`。写成 YAML null（`account_cooldown:` 或 `account_cooldown: ~`，即只写键名、不写值）视为未设置，取 `2h`，与其他可选键一致。`appConfig.AccountCooldown`（`yaml:"-"`）为解析后的值，`poolConfig` 把它填入 `PoolConfig.AccountCooldown`。
 - `max_concurrent_requests` 是同时处理的生成请求数上限（见 `pool.md` 的「生成请求并发上限」与 `http-api.md`）。缺省为 `32`，显式 `0` 表示不限制；负数与非整数启动失败，错误信息包含字段名 `max_concurrent_requests`。写成空值（`max_concurrent_requests:` 即 YAML null）时按未设置处理，取 `32`。传给 Pool 的 `PoolConfig.MaxConcurrentRequests` 与之相同。
 - `quota_refresh_interval` 是额度的节流窗口，也是后台定时刷新的判断依据（见 `quota-stats.md`）。无法解析、非正或小于 `1m` 的值启动失败，错误信息包含字段名 `quota_refresh_interval`；省略时为 `1h`。它与是否设置 `management_key` 无关。
 - `appConfig.poolConfig(logger)` 生成 `copilot.PoolConfig`（`CredentialsDir=DataPath/credentials`、`CacheDir=DataPath/cache`、`QuotaRefreshInterval` 等），`poolAccounts()` 把凭证转换为 `[]copilot.PoolAccount`（保持文件名顺序）；`loadConfig` 与 `serve` 都经 `NewManagedPool` 建池。
 - `serve` 在 HTTP 服务开始监听后启动 `pool.RunQuotaRefresh`，随退出信号（或 serve 返回）取消；它不参与 HTTP 关闭等待，也不影响会话亲和的保存顺序。
-- 关闭时保存会话亲和表前，`saveSessionAffinity` 最多等待 5 秒进入冷却的异步副作用（`Pool.WaitCooldownEffectsTimeout`，清缓存、删绑定、写 `cooldown.json`）。超时记 Warn「会话亲和：等待冷却副作用超时，继续保存」并照常保存，因此关闭耗时至多增加 5 秒。
+- 关闭时保存会话亲和表前，`saveSessionAffinity` 最多等待 5 秒进入冷却的异步副作用（`Pool.WaitCooldownEffectsTimeout`，清缓存、删绑定、写 `cooldown.json`、尝试发送钉钉通知）。超时记 Warn「会话亲和：等待冷却副作用超时，继续保存」并照常保存，因此关闭耗时至多增加 5 秒。
+
+## 钉钉 402 冷却通知
+
+```yaml
+dingding-robot:
+  webhook: "https://oapi.dingtalk.com/robot/send?access_token=REPLACE_ME"
+  secret: "REPLACE_ME"
+dingding-user-ghcs:
+  "+12025550123": [alice, bob]
+```
+
+- 默认关闭。启用时填写钉钉自定义机器人完整 HTTPS webhook（含 `access_token`）和加签密钥。两项均为空时关闭。机器人配置可从钉钉群内的自定义机器人设置中取得。[钉钉自定义机器人接入](https://open.dingtalk.com/document/robots/custom-robot-access) · [加签设置](https://open.dingtalk.com/document/robots/customize-robot-security-settings)
+- 手机号可带前导 `+`，配置中可用引号保留其文本形式。同一手机号可负责多个 GitHub 账号，每个账号只能映射一个手机号。账号匹配忽略大小写及首尾空白。纯数字等容易被 YAML 解析成其他类型的用户名请加引号。启动前可预配待导入的账号。
+- 账号因实际收到上游 402 而新进入冷却时，后台最多尝试投递一次，并只 @ 对应手机号。未映射的账号跳过，同一轮冷却去重。通知会提示负责人确认支付，并附上 [GitHub AI 用量账单页面](https://github.com/settings/billing/ai_usage)。
+- 修改 `dingding-robot` 或 `dingding-user-ghcs` 后需重启。配置项和账号列表的排列顺序不影响差异判断。
 
 ## 控制台编辑与热更新
 
@@ -65,7 +80,7 @@ quota_refresh_interval: "1h"  # Go duration，必须 >= 1m，默认 1h
 - 仅在 `management_key` 非空时启用（`serve` 才会创建 `configFile`）。
 - 字段分类（输出顺序固定）：
   - 热更新（保存后立即生效）：`api_key`、`management_key`、`log_level`、`models_cache_ttl`、`quota_refresh_interval`、`session_affinity_max_per_account`、`account_cooldown`、`max_concurrent_requests`。
-  - 需重启：`listen`、`data_path`、`logs_path`、`host`、`log_to_stderr`、`log_max_size_mb`、`log_max_backups`、`session_affinity`、`session_affinity_ttl`。这些字段照常写入文件，但接口与控制台标出「需重启生效」。
+  - 需重启：`listen`、`data_path`、`logs_path`、`host`、`log_to_stderr`、`log_max_size_mb`、`log_max_backups`、`session_affinity`、`session_affinity_ttl`、`dingding-robot`、`dingding-user-ghcs`。这些字段照常写入文件，但接口与控制台标出「需重启生效」。
 - 比较的是 `parseConfig` 规范化后的值：`session_affinity_ttl: 120m` 与 `2h` 相同，`data_path` 比较解析后的路径，密钥比较去除首尾空白后的值；只改注释时 `changed` 与 `restart_required` 都为空。`changed`（热更新字段）相对「当前已生效值」（保存成功后随之更新）；`restart_required`（需重启字段）相对「进程启动时的值」（永不更新）。
 - `revision` 是文件字节的 SHA-256 小写十六进制。保存时先比较 `revision` 与当前磁盘文件，不一致返回 409（文件已被外部修改，需重新加载）；再校验内容，无效返回 400；通过后才写文件。
 - 不能通过控制台把 `management_key` 清空：校验与保存都视为无效配置（`不能通过控制台清空 management_key（会导致控制台与管理接口不可用）`），否则控制台与管理接口会不可用。需要禁用管理接口时直接编辑文件并重启。

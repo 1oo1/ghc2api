@@ -42,6 +42,8 @@ type PoolConfig struct {
 	LogFile               string       // 当前日志文件的完整路径，控制台据此读取日志（含滚动备份）；空表示未配置
 	Client                *http.Client // 访问 GitHub/Copilot 的客户端（测试注入），新增账号与设备登录也使用它
 	Logger                *slog.Logger
+	// OnCooldown402 在账号因上游 402 新进入冷却后异步调用，参数为小写账号 ID，可为 nil。
+	OnCooldown402 func(context.Context, string)
 	// ConfigStore 提供控制台读取、校验与保存配置文件的能力（见 management_config.go）；nil 表示不提供配置接口。
 	ConfigStore ConfigStore
 }
@@ -66,11 +68,12 @@ type poolAccount struct {
 	swrrCurrent int // 平滑加权轮询的当前值，见 swrrPickLocked
 
 	// cooldown 是账号固定的冷却时长，非 0 时优先；池内账号为 0，改为跟随池的当前值 cooldownSrc（见 cooldownDuration）。
-	cooldown    time.Duration
-	cooldownSrc *liveDuration
-	affinity    *affinityTable   // 会话绑定表，冷却时删除指向本账号的绑定；未开启亲和时为 nil
-	effects     *cooldownEffects // 进入冷却的异步副作用计数，由池持有（见 Pool.WaitCooldownEffects）
-	errs        cooldownTracker  // 连续错误计数与冷却原因，见 cooldown.go
+	cooldown      time.Duration
+	cooldownSrc   *liveDuration
+	affinity      *affinityTable   // 会话绑定表，冷却时删除指向本账号的绑定；未开启亲和时为 nil
+	effects       *cooldownEffects // 进入冷却的异步副作用计数，由池持有（见 Pool.WaitCooldownEffects）
+	onCooldown402 func(context.Context, string)
+	errs          cooldownTracker // 连续错误计数与冷却原因，见 cooldown.go
 
 	requests atomic.Uint64 // 分发到该账号的请求数（含模型列表与生成）
 	failures atomic.Uint64 // 其中响应状态 >= 400 的数量
@@ -96,6 +99,7 @@ func (p *Pool) newAccount(service *Service, id string) *poolAccount {
 	account.cooldown, account.cooldownSrc = 0, &p.accountCooldown
 	account.affinity = p.affinity
 	account.effects = &p.effects
+	account.onCooldown402 = p.config.OnCooldown402
 	return account
 }
 

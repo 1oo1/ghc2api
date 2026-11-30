@@ -43,7 +43,7 @@ const (
 	ruleIgnore     failureRule = iota // 其他 4xx（400、404、413、422 等）：既不计数也不清零
 	ruleImmediate                     // 401、403：一次即冷却
 	ruleCounted                       // 429、5xx、网络错误与 session 获取失败：连续 cooldownStreakLimit 次后冷却
-	ruleUntilReset                    // 402（额外预算用尽）：一次即冷却，截止到主额度重置时刻（见 untilResetDeadline）
+	ruleUntilReset                    // 上游 402：一次即冷却，截止到主额度重置时刻（见 untilResetDeadline）
 )
 
 // ruleOf 按状态码决定错误的处理方式，只对状态码 >= 400 调用（2xx 清零与 3xx 忽略由调用方处理）。
@@ -96,15 +96,21 @@ func (a *poolAccount) countFailure(ctx context.Context, rule failureRule, reason
 	}
 	a.errs.streak = 0
 	a.errs.reason = reason
+	notify := rule == ruleUntilReset && a.onCooldown402 != nil
+	pending := 1
+	if notify {
+		pending++
+	}
+	a.effects.begin(pending)
 	a.service.setCooldown(until)
 	a.errs.mu.Unlock()
-	a.enterCooldown(ctx, until, reason)
+	a.enterCooldown(ctx, until, reason, notify)
 	return true
 }
 
 // untilResetDeadline 返回 402 冷却的截止时间：缓存额度中主额度的重置时刻；
 // 没有额度数据、没有主额度、重置时间不可解析或不晚于 now 时退回 now + 冷却时长（见 cooldownDuration）。
-// 额外预算用尽不会自行恢复，冷却到重置时刻可避免反复试探；付款后可手动解除冷却（clear_cooldown）。
+// 冷却到重置时刻可避免反复试探；核对并处理账号状态后可手动解除冷却（clear_cooldown）。
 func (a *poolAccount) untilResetDeadline(now time.Time) time.Time {
 	quota, _ := a.quota.snapshot()
 	if main, _ := quotaBuckets(quota); main != nil {
@@ -142,13 +148,19 @@ func (a *poolAccount) cooldownReason() string {
 // enterCooldown 输出进入冷却的 Warn 日志（不含 token），并在后台执行副作用。
 // 副作用独立于触发它的请求：请求的取消与结束都不影响它，因此使用 context.WithoutCancel 保留日志等上下文值。
 // 调用方不得持有 a.errs.mu。
-func (a *poolAccount) enterCooldown(ctx context.Context, until time.Time, reason string) {
+func (a *poolAccount) enterCooldown(ctx context.Context, until time.Time, reason string, notify bool) {
 	a.service.log(ctx, slog.LevelWarn, "账号进入冷却", "id", a.id, "reason", reason, "until", until.Format(time.RFC3339))
-	a.effects.begin()
+	ctx = context.WithoutCancel(ctx)
 	go func() {
 		defer a.effects.end()
-		a.settleCooldown(context.WithoutCancel(ctx), until, reason)
+		a.settleCooldown(ctx, until, reason)
 	}()
+	if notify {
+		go func() {
+			defer a.effects.end()
+			a.onCooldown402(ctx, a.id)
+		}()
+	}
 }
 
 // cooldownEffects 计数进行中的冷却异步副作用，供关闭时等待（见 Pool.WaitCooldownEffectsTimeout）。
@@ -160,11 +172,11 @@ type cooldownEffects struct {
 	idle    chan struct{} // 有等待者且仍有进行中的副作用时存在；计数降为零时关闭并置空
 }
 
-// begin 登记一个进行中的副作用。
-func (e *cooldownEffects) begin() {
+// begin 一次登记本轮冷却的所有副作用。
+func (e *cooldownEffects) begin(count int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.pending++
+	e.pending += count
 }
 
 // end 注销一个已结束的副作用；计数降为零时唤醒所有等待者。
@@ -193,7 +205,7 @@ func (e *cooldownEffects) idleChan() <-chan struct{} {
 	return e.idle
 }
 
-// WaitCooldownEffects 等待所有进入冷却的异步副作用（清空缓存、删除会话绑定、写入 cooldown.json）结束。
+// WaitCooldownEffects 等待所有进入冷却的异步副作用（清空缓存、删除会话绑定、写入 cooldown.json、402 通知）结束。
 // 没有上界，测试与需要完整结果的场景使用；服务关闭时应使用 WaitCooldownEffectsTimeout。
 func (p *Pool) WaitCooldownEffects() {
 	<-p.effects.idleChan()

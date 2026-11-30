@@ -14,7 +14,7 @@ NewManagedPool(PoolConfig, []PoolAccount) (*Pool, error)
 ```
 
 - `PoolConfig`：`APIKey`、`ManagementKey`、`CredentialsDir`、`Host`（顶层覆盖）、`CacheDir`（测试须指向 `t.TempDir()`）、`ModelsCacheTTL`、`SessionAffinityTTL`（≤0 关闭亲和）、`SessionAffinityMaxPerAccount`（每账号有效绑定数上限，≤0 不限制；缺省 5 由 cmd 层设置，见 `session-affinity.md`）、`AccountCooldown`（账号冷却时长，≤0 使用 `DefaultAccountCooldown` = 2 小时；cmd 层由 `account_cooldown` 设置，见 `config.md`）、`MaxConcurrentRequests`（生成请求并发上限，≤0 不限制；缺省 32 由 cmd 层设置，见下文「分发」流程）、`ConfigStore`（控制台读写配置文件的存储，nil 不提供配置接口，见 `management.md`）、`Client`（测试注入）、`Logger`。其中密钥、`ModelsCacheTTL`、`QuotaRefreshInterval`、`SessionAffinityMaxPerAccount`、`AccountCooldown`、`MaxConcurrentRequests` 只是初始值，运行中可由 `Pool.ApplySettings` 修改（`settings.go`）。
-- `(*Pool).WaitCooldownEffectsTimeout(d) bool`：最多等待 d，等待进入冷却的异步副作用（清空缓存、删除绑定、写 `cooldown.json`）全部结束；超时返回 false。cmd 层关闭时使用（`d` 为 5 秒，见 `config.md`）。`(*Pool).WaitCooldownEffects()` 无上界，供测试使用。
+- `(*Pool).WaitCooldownEffectsTimeout(d) bool`：最多等待 d，等待进入冷却的异步副作用（清空缓存、删除绑定、写 `cooldown.json`、尝试发送钉钉通知）全部结束；超时返回 false。cmd 层关闭时使用（`d` 为 5 秒，见 `config.md`）。`(*Pool).WaitCooldownEffects()` 无上界，供测试使用。
 - `APIKey` 必填（失败即拒绝）：`New`、`NewPool`、`NewManagedPool` 在 `APIKey` 去首尾空白后为空时返回错误；`requireAPIKey` 收到空密钥时拒绝除 `/healthz`、`/favicon.ico` 外的所有请求，`requireManagementKey` 收到空管理密钥时同样拒绝（空密钥与空请求头的哈希相同，不能交给 `secretMatches` 比较）。库层只要求非空，32 字节的长度下限由 cmd 配置层（`loadConfig`）强制。
 - `PoolAccount`：`Token`、`Host`、`User`（必填）、`Disabled`、`Priority`。
 - `NewManagedPool`：`APIKey` 为空时返回错误；仅 `ManagementKey` 非空时允许 0 账号；账号重复（Host+Token 相同）或用户名忽略大小写重复、`ManagementKey` 与 `APIKey`（去首尾空白）相同、用户名不合规，均返回错误。
@@ -82,7 +82,7 @@ flowchart TD
     E -- 是 --> X3["不计数，不延长、不重复触发"]
     E -- 否 --> C{"错误类别"}
     C -- "400 与其他 4xx" --> X2["既不加也不清零，不冷却"]
-    C -- "402（额外预算用尽）" --> D2["立即触发冷却<br/>截止时间 = 主额度重置时刻<br/>（不可用时为 now + account_cooldown）"]
+    C -- "402" --> D2["立即触发冷却<br/>截止时间 = 主额度重置时刻<br/>（不可用时为 now + account_cooldown）"]
     D2 --> H
     C -- "401 / 403" --> C1{"/responses 的失效输出项错误？"}
     C1 -- 是 --> X5["忽略：不计数、不冷却、不写风控记录；401 改为 500 返回"]
@@ -189,12 +189,14 @@ flowchart TD
 - 例外：上游 `/responses` 因输出项绑定在原连接上而拒绝回放（401 `does not belong to this connection`，或 400 `encrypted content … could not be verified`，见 `http-api.md`）是请求内容问题，不是账号凭证问题。`Service` 清理后重试一次；无法重试或重试后仍失败时，返回上游响应（401 改为 500，正文不变，避免服务前端因过多 401 封禁客户端 IP；400 不变），并在响应写入器上标记 `failureIgnored`（经 `generationWriter` 的 `Unwrap` 传到 `statusResponseWriter`），因此既不计入账号的 `errors`，也不计入连续错误（不加也不清零），401 也不冷却、不写风控记录（`recordRisk` 因未进入冷却而不触发）。重试成功得到的响应按其状态码照常处理。
 - GitHub OAuth 明确拒绝触发账号退避，见 `upstream.md`。这类 session 失败或退避命中沿用 session 获取失败时的账号切换及响应返回规则。响应照常计入请求与失败统计，退避由独立内存期限管理，会话风控、通用冷却、写盘与错误触发的额度刷新均跳过。
 - 401 或 403 一次即冷却（账号已在冷却中则不计，见下；失效输出项错误及 GitHub OAuth 明确拒绝除外）。其他计入的错误（429、5xx、网络错误、session 获取失败）连续第 3 次触发冷却。
-- 402（额外预算用尽，例如 `You've reached your additional usage limit for your plan`）一次即冷却，原因 `402`，截止时间为缓存额度中主额度的重置时刻（`untilResetDeadline`，解析规则同 `parseResetTime`）；没有额度数据、没有主额度、重置时间不可解析或不晚于当前时间时退回 `account_cooldown`。额外预算用尽不会自行恢复，冷却到重置时刻避免反复试探；在 GitHub 付款后用 `clear_cooldown` 手动解除；若缓存额度仍显示耗尽（主额度与 Additional Budget 都为 0，见「账号选择」），账号仍会被跳过，需再强制刷新额度（`POST /v0/management/quota/refresh`，或等待后台刷新）。截止时间不封顶（重置时刻按月，实际不会过远）。402 不写风控记录。生成响应与 session 交换返回的 402 都适用。
+- 收到上游 402 即进入冷却，原因 `402`，截止时间为缓存额度中主额度的重置时刻（`untilResetDeadline`，解析规则同 `parseResetTime`）；没有额度数据、没有主额度、重置时间不可解析或不晚于当前时间时退回 `account_cooldown`。冷却到重置时刻可避免反复试探。请核对 GitHub Copilot 预算和账单状态，处理后可用 `clear_cooldown` 手动解除冷却；若缓存额度仍显示耗尽（主额度与 Additional Budget 都为 0，见「账号选择」），账号仍会被跳过，需再强制刷新额度（`POST /v0/management/quota/refresh`，或等待后台刷新）。截止时间不封顶（重置时刻按月，实际不会过远）。402 不写风控记录。生成响应、session 交换和模型列表返回的 402 都适用。
 - 触发冷却后计数清零；账号已在冷却中时再出错不延长冷却、不重复触发、不计数。
 - 同一请求只计一次：session 获取失败在 `pickSession` 中计入；若该账号是最后一个尝试的账号并经 `handleError` 写出错误，`forward` 只更新统计，不再计数。
 - 错误响应原样返回客户端，包括触发冷却的那次请求（429 原样流式透传，不在本请求内换号）。
 
 冷却：
+
+- 配置了钉钉机器人和账号负责人时，实际收到上游 402 且新进入冷却的账号会在后台尝试通知一次，只 @ 对应手机号。未映射的账号跳过，同一轮冷却内的重复 402 和重启恢复的冷却记录均不重复发送。发送与本地落盘、清缓存独立执行，失败仅记录安全日志。两个钉钉配置键修改后需重启，见 `config.md`。
 
 - 时长由 `account_cooldown` 配置（缺省 `2h`，见 `config.md`；402 例外，见上），库层 `PoolConfig.AccountCooldown <= 0` 时使用 `DefaultAccountCooldown`。冷却时长可由 `ApplySettings` 热更新：账号进入冷却时读取池的当前值（`poolAccount.cooldownDuration`，`NewPool` 路径与未接入池的账号使用缺省值），已在冷却中的截止时间不变。原来的 1 分钟短冷却已取消。
 - 冷却期间账号完全不参与选择（与额度耗尽一样跳过），会话绑定指向冷却账号时视为不可用；全部账号不可用时返回 503。

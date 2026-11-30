@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -66,6 +67,11 @@ type appConfig struct {
 	// MaxConcurrentRequestsValue 保留原值以区分缺省值（32）与显式 0（不限制）；非法输入（同 log_max_backups）。
 	MaxConcurrentRequestsValue *string `yaml:"max_concurrent_requests"`
 	MaxConcurrentRequests      int     `yaml:"-"`
+
+	DingDingRobotValue yaml.Node `yaml:"dingding-robot"`
+	DingDingUsersValue yaml.Node `yaml:"dingding-user-ghcs"`
+	dingDingRobot      dingDingRobotConfig
+	dingDingMobiles    map[string]string // 规范化账号到手机号，解析后只读
 
 	CacheDir            string      `yaml:"-"`
 	configMode          os.FileMode `yaml:"-"`
@@ -151,6 +157,9 @@ func parseConfig(path string, data []byte) (appConfig, error) {
 			return appConfig{}, errors.New("配置文件只允许包含一个 YAML 文档")
 		}
 		return appConfig{}, fmt.Errorf("配置文件 %q 包含无效的尾随内容: %w", path, err)
+	}
+	if err := config.parseDingDing(); err != nil {
+		return appConfig{}, err
 	}
 	config.Listen = strings.TrimSpace(config.Listen)
 	if config.Listen == "" {
@@ -278,6 +287,10 @@ func parseConfig(path string, data []byte) (appConfig, error) {
 // poolConfig 生成账号池的服务级配置；账号相关的设置由 poolAccounts 提供。
 // 关闭会话亲和时 SessionAffinityTTL 为 0；每账号绑定上限与生成请求并发上限原样传入，0 表示不限制。
 func (c appConfig) poolConfig(logger *slog.Logger) copilot.PoolConfig {
+	return c.poolConfigWithRobotTransport(logger, nil)
+}
+
+func (c appConfig) poolConfigWithRobotTransport(logger *slog.Logger, robotTransport http.RoundTripper) copilot.PoolConfig {
 	affinityTTL := c.SessionAffinityTTL
 	if !c.SessionAffinity {
 		affinityTTL = 0
@@ -289,7 +302,8 @@ func (c appConfig) poolConfig(logger *slog.Logger) copilot.PoolConfig {
 		SessionAffinityTTL: affinityTTL, SessionAffinityMaxPerAccount: c.SessionAffinityMaxPerAccount,
 		AccountCooldown:       c.AccountCooldown,
 		MaxConcurrentRequests: c.MaxConcurrentRequests, Logger: logger,
-		LogFile: filepath.Join(c.LogsPath, logFileName),
+		OnCooldown402: c.dingDingNotifier(logger, robotTransport),
+		LogFile:       filepath.Join(c.LogsPath, logFileName),
 	}
 }
 
