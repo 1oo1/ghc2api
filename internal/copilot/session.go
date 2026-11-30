@@ -77,6 +77,9 @@ func (s *Service) getSession(ctx context.Context) (session, error) {
 		s.log(ctx, slog.LevelDebug, "复用磁盘中的 Copilot session", "expires_at", cached.ExpiresAt)
 		return cached, nil
 	}
+	if err := s.githubBackoff.blocked(ctx); err != nil {
+		return session{}, err
+	}
 	s.log(ctx, slog.LevelInfo, "开始通过 OAuth 获取 Copilot session")
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -87,6 +90,11 @@ func (s *Service) getSession(ctx context.Context) (session, error) {
 	defer res.Body.Close()
 	data, err := readLimited(res.Body, maxMetadataBody)
 	if res.StatusCode != http.StatusOK {
+		if err == nil {
+			if denial := s.githubBackoff.noteDenial(ctx, res, data); denial != nil {
+				return session{}, denial
+			}
+		}
 		// 错误状态按上游状态码计数，即使正文读取失败（此时 data 可能不完整，但状态码可靠）。
 		return session{}, &upstreamError{res.StatusCode, data, res.Header}
 	}

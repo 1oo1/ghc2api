@@ -457,6 +457,9 @@ func (p *Pool) pickSession(r *http.Request, key, model string) (sessionPick, err
 // 使账号进入冷却的 401/403 记录会话键 key 的风控（key 为空时不记录），非限流错误时异步刷新额度。
 func (p *Pool) noteSessionFailure(ctx context.Context, key string, account *poolAccount, err error) {
 	account.service.log(ctx, slog.LevelWarn, "账号会话获取失败", "error", err)
+	if isGitHubDenial(err) {
+		return
+	}
 	status, cooled := account.countSessionFailure(ctx, err)
 	p.recordRisk(ctx, key, status, cooled)
 	if !isUpstreamRateLimit(err) {
@@ -473,6 +476,7 @@ func (p *Pool) serve(w http.ResponseWriter, r *http.Request, account *poolAccoun
 // record 记录账号处理了一次请求：请求数加 1，最近使用时间更新，然后按结果更新统计与连续错误计数：
 //   - 客户端已取消（reqCtx 为 context.Canceled）：不计数、不清零、不刷新额度，账号也不会因此冷却；
 //   - 上游的非错误状态（3xx，或标记为 failureIgnored）：既不计数也不清零；
+//   - GitHub OAuth 明确拒绝（failureGitHubDenial）：失败数 +1，连续错误计数保持原值，额度不刷新；
 //   - 网络错误（写出的 502 或上游成功响应的正文中断，标记为 failureNetwork）：失败数 +1，原因为 network 计入连续错误，异步刷新额度；
 //   - 成功（< 300）：清零连续错误计数；
 //   - 其他 >= 400：失败数 +1，按状态码计入连续错误（见 ruleOf）；非 429 时异步刷新额度，429 是限流，不刷新。
@@ -490,6 +494,8 @@ func (a *poolAccount) record(reqCtx context.Context, w http.ResponseWriter, hand
 	switch {
 	case writer.failure == failureIgnored, writer.status >= http.StatusMultipleChoices && writer.status < http.StatusBadRequest:
 		// 上游的重定向等非错误状态：既不计数也不清零。
+	case writer.failure == failureGitHubDenial:
+		a.failures.Add(1)
 	case writer.failure == failureNetwork:
 		a.failures.Add(1)
 		if countErrors {

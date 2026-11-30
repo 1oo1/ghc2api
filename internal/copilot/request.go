@@ -2,6 +2,7 @@ package copilot
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -108,10 +109,9 @@ func (b upstreamBody) Read(p []byte) (int, error) {
 // tidyItemIDs 为 true 时（仅 /responses），SSE 流经 itemIDTidy 统一输出项 id；非 SSE 回复除下面的还原外逐字节透传。
 // restore 非空时（仅 Grok 的 /responses 且请求有改名或自定义调用，见 grokreply.go）且上游状态是 2xx，回复里模型的调用先被还原：
 // SSE 流在 itemIDTidy 之前经 restore 改写；JSON 回复读完整后改写，Content-Length 随之更新。错误状态的回复不改写。
-func streamResponse(w http.ResponseWriter, res *http.Response, tidyItemIDs bool, restore *grokRestorer) {
-	defer res.Body.Close()
+func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, res *http.Response, tidyItemIDs bool, restore *grokRestorer, geminiFree geminiFreeTools) {
 	if res.StatusCode/100 != 2 {
-		restore = nil
+		restore, geminiFree = nil, nil
 	}
 	copyResponseHeaders(w.Header(), res.Header)
 	if res.StatusCode >= http.StatusBadRequest {
@@ -123,10 +123,20 @@ func streamResponse(w http.ResponseWriter, res *http.Response, tidyItemIDs bool,
 	if stream {
 		w.Header().Set("X-Accel-Buffering", "no")
 	}
+	adaptGeminiStream := stream && len(geminiFree) != 0
+	if adaptGeminiStream {
+		w.Header().Del("Content-Length")
+	} else {
+		defer res.Body.Close()
+	}
 	body := upstreamBody{body: res.Body, w: w, success: res.StatusCode < http.StatusBadRequest}
 	if !stream {
+		if len(geminiFree) != 0 && strings.Contains(contentType, "json") {
+			copyRestoredJSON(w, res.StatusCode, body, 16<<20, geminiFree.restoreJSON)
+			return
+		}
 		if restore != nil && strings.Contains(contentType, "json") {
-			copyRestoredJSON(w, res.StatusCode, body, restore)
+			copyRestoredJSON(w, res.StatusCode, body, grokJSONLimit, restore.restoreJSON)
 			return
 		}
 		w.WriteHeader(res.StatusCode)
@@ -145,10 +155,18 @@ func streamResponse(w http.ResponseWriter, res *http.Response, tidyItemIDs bool,
 		if len(b) == 0 {
 			return true
 		}
-		if _, err := w.Write(b); err != nil {
+		if adaptGeminiStream {
+			if err := writeChunks(w, b); err != nil {
+				return false
+			}
+		} else if _, err := w.Write(b); err != nil {
 			return false
 		}
 		return controller.Flush() == nil
+	}
+	if adaptGeminiStream {
+		streamGeminiFree(ctx, cancel, w, res.Body, geminiFree, send)
+		return
 	}
 	buffer := make([]byte, 32<<10)
 	for {
@@ -203,12 +221,12 @@ func writeChunks(w io.Writer, data []byte) error {
 }
 
 // copyRestoredJSON 读入上游的 JSON 回复，还原其中模型的调用后分块写给客户端。回复不是可还原的 response 或没有改动时原样写出；
-// 超过 grokJSONLimit 时不还原，把已读部分与剩余部分原样写出，状态码、响应头与 Content-Length 都不变。
+// 超过 limit 时不还原，把已读部分与剩余部分原样写出，状态码、响应头与 Content-Length 都不变。
 // 改写后 Content-Length 设为新正文的长度。读取上游失败时（已由 upstreamBody 标记网络错误）把已读到的部分原样写出，与不还原时一致。
-func copyRestoredJSON(w http.ResponseWriter, status int, body io.Reader, restore *grokRestorer) {
-	data, err := io.ReadAll(io.LimitReader(body, int64(grokJSONLimit)+1))
-	if err == nil && len(data) <= grokJSONLimit {
-		if restored, ok := restore.restoreJSON(data); ok {
+func copyRestoredJSON(w http.ResponseWriter, status int, body io.Reader, limit int, restore func([]byte) ([]byte, bool)) {
+	data, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
+	if err == nil && len(data) <= limit {
+		if restored, ok := restore(data); ok {
 			data = restored
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		}

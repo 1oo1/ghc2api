@@ -245,8 +245,12 @@ func (f quotaFields) number(key string) (float64, bool) {
 }
 
 // fetchQuota 请求 /copilot_internal/user 获取额度，成功时设置 ObservedAt。
-// 429 返回 errQuotaRateLimited；其他非 2xx 返回 *upstreamError；2xx 但正文非法时返回解析错误。
+// GitHub 明确拒绝或命中共享退避时返回 *githubDenial；普通限流返回 errQuotaRateLimited。
+// 其他非 2xx 返回 *upstreamError；2xx 但正文非法时返回解析错误。
 func (s *Service) fetchQuota(ctx context.Context) (Quota, error) {
+	if err := s.githubBackoff.blocked(ctx); err != nil {
+		return Quota{}, err
+	}
 	res, err := s.githubRequest(ctx, "/copilot_internal/user", true)
 	if err != nil {
 		return Quota{}, err
@@ -255,6 +259,9 @@ func (s *Service) fetchQuota(ctx context.Context) (Quota, error) {
 	data, err := readLimited(res.Body, maxMetadataBody)
 	if err != nil {
 		return Quota{}, err
+	}
+	if denial := s.githubBackoff.noteDenial(ctx, res, data); denial != nil {
+		return Quota{}, denial
 	}
 	switch {
 	case res.StatusCode == http.StatusTooManyRequests,
@@ -347,7 +354,7 @@ func (a *poolAccount) saveQuotaLocked(ctx context.Context) {
 
 // refresh 刷新账号额度。force 为 false 时，距上次尝试不足账号的刷新间隔（Service.quotaRefreshInterval）则直接返回。
 // 限流（429）保留旧数据并标记 Stale，不视为错误；其他错误保留旧数据并返回错误，由调用方决定如何展示。
-// 每次有结果的刷新（成功、限流或其他错误）后都写入 quota.json；调用方取消时不写入。
+// 刷新结果写入 quota.json；调用方取消或遇到 GitHub 明确拒绝时保留原文件。
 func (a *poolAccount) refresh(ctx context.Context, force bool) error {
 	a.quota.mu.Lock()
 	fresh := !force && !a.quota.retry && !a.quota.checkedAt.IsZero() &&
@@ -368,6 +375,10 @@ func (a *poolAccount) refresh(ctx context.Context, force bool) error {
 
 	a.quota.mu.Lock()
 	defer a.quota.mu.Unlock()
+	if isGitHubDenial(err) {
+		a.markQuotaStaleLocked()
+		return nil
+	}
 	a.quota.retry = false
 	a.quota.checkedAt = time.Now()
 	var result error
@@ -376,20 +387,25 @@ func (a *poolAccount) refresh(ctx context.Context, force bool) error {
 		a.quota.data = &quota
 		a.quota.errText = ""
 	case errors.Is(err, errQuotaRateLimited):
-		if a.quota.data != nil {
-			stale := *a.quota.data
-			stale.Stale = true
-			a.quota.data = &stale
-			a.quota.errText = ""
-		} else {
-			a.quota.errText = errQuotaRateLimited.Error()
-		}
+		a.markQuotaStaleLocked()
 	default:
 		a.quota.errText = a.quotaErrorText(err)
 		result = err
 	}
 	a.saveQuotaLocked(ctx)
 	return result
+}
+
+// markQuotaStaleLocked 保留已观察的额度并在内存标记过时，调用方须持有 quota.mu。
+func (a *poolAccount) markQuotaStaleLocked() {
+	if a.quota.data != nil {
+		stale := *a.quota.data
+		stale.Stale = true
+		a.quota.data = &stale
+		a.quota.errText = ""
+	} else {
+		a.quota.errText = errQuotaRateLimited.Error()
+	}
 }
 
 // quotaErrorText 返回额度刷新失败时展示给用户的文本（quota_error 与 502 响应共用）：

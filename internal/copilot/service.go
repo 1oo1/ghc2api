@@ -45,6 +45,8 @@ type Service struct {
 	secretsMu     sync.RWMutex
 	secrets       map[string]struct{}
 
+	githubBackoff githubBackoff
+
 	sessionMu contextMutex
 	session   session
 	modelsMu  contextMutex
@@ -279,6 +281,9 @@ func isUpstreamRateLimit(err error) bool {
 //   - 上游返回非错误状态（如 3xx）：以 502 写出，但标记为忽略，既不计数也不清零；
 //   - 其他错误（网络错误等）：以 502 写出，标记为网络错误，冷却原因记为 network 而不是 502。
 func (s *Service) handleError(ctx context.Context, w http.ResponseWriter, err error) {
+	if isGitHubDenial(err) {
+		markFailure(w, failureGitHubDenial)
+	}
 	var upstream *upstreamError
 	if errors.As(err, &upstream) {
 		if upstream.status < http.StatusBadRequest {
@@ -395,12 +400,16 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		writeError(w, http.StatusBadRequest, "请求必须是 JSON 对象，并包含非空字符串 model")
 		return
 	}
+	if path == "/responses" {
+		body = fitResponsesInput(body) // retryStaleItems 也使用修整后的请求体。
+	}
 	model := *request.Model
 	// Copilot 的 Gemini 对部分工具 schema 整个请求返回 400，转发前依次适配：required 与重名工具（geminitools.go）、
 	// 几种形状的 schema（geminishapes.go）、缺 type 的节点（geminitypes.go，须在形状改写之后：补出的 items 等也要补 type）。
 	geminiChat := path == "/chat/completions" && geminiModel(model)
+	var geminiFree geminiFreeTools
 	if geminiChat {
-		body = geminiToolTypes(geminiToolShapes(geminiToolsFit(body)))
+		body, geminiFree = geminiFreeRequest(body, geminiToolTypes(geminiToolShapes(geminiToolsFit(body))))
 	}
 	// Copilot 前面的 Grok 对自定义工具、namespace 工具与根联合的参数返回裸的 400/422，转发前改写（见 groktools.go）；
 	// 有改名或自定义调用时，2xx 回复里模型的调用要还原（见 grokreply.go）。其后的重试请求体基于改写后的请求体。
@@ -422,6 +431,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 	// X-Initiator 与 Copilot-Vision-Request 取决于（/responses 改写后的）请求体；改写删去的字段不影响这两项判断。
 	xInitiator := initiator(body)
 	vision := hasVision(body)
+	unfittedBody := body
 	if geminiChat && vision {
 		body, _ = fitGeminiImages(body, s.imageCap(model))
 	}
@@ -451,9 +461,15 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		}
 	}
 	s.acceptTerms(r.Context(), current, model)
+	upstreamCtx := r.Context()
+	var cancelUpstream context.CancelFunc
+	if len(geminiFree) != 0 {
+		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
+		defer cancelUpstream()
+	}
 	// send 向上游发送一次生成请求；同一账号、session 与模型的重发只替换请求体。
 	send := func(payload []byte) (*http.Response, error) {
-		req, err := s.apiRequest(r.Context(), current, http.MethodPost, path, payload)
+		req, err := s.apiRequest(upstreamCtx, current, http.MethodPost, path, payload)
 		if err != nil {
 			return nil, err
 		}
@@ -466,7 +482,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		if vision {
 			req.Header.Set("Copilot-Vision-Request", "true")
 		}
-		res, err := s.doAPI(r.Context(), req)
+		res, err := s.doAPI(upstreamCtx, req)
 		if err != nil {
 			return nil, errors.New("Copilot 生成请求失败: " + err.Error())
 		}
@@ -479,7 +495,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		res, err = s.retryStaleItems(r.Context(), w, res, body, model, send)
 	}
 	if err == nil && geminiChat && vision {
-		res, err = s.retryGeminiImageCap(r.Context(), res, body, model, send)
+		res, err = s.retryGeminiImageCap(r.Context(), res, unfittedBody, body, model, send)
 	}
 	if err != nil {
 		s.handleError(r.Context(), w, err)
@@ -514,7 +530,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 	s.log(r.Context(), apiStatusLogLevel(res.StatusCode), "生成响应开始返回客户端",
 		"status", res.StatusCode, "model", model)
 	// 429 与其他错误的计数、冷却由 Pool 按写给客户端的状态码处理（见 cooldown.go）；这里原样流式透传。
-	streamResponse(w, res, path == "/responses", restore)
+	streamResponse(upstreamCtx, cancelUpstream, w, res, path == "/responses", restore, geminiFree)
 }
 
 // modelRefusal 判断上游 400 正文是否为模型不可用的拒绝：

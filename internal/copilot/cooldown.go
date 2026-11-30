@@ -304,9 +304,10 @@ func (s *Service) writeCacheUnlessCooling(name string, value any) error {
 type failureKind int
 
 const (
-	failureNone    failureKind = iota
-	failureNetwork             // 网络错误：写出的 502，或上游成功响应的正文中断；计为 network
-	failureIgnored             // 上游的非错误状态（如 3xx）：既不计数也不清零
+	failureNone         failureKind = iota
+	failureNetwork                  // 网络错误：写出的 502，或上游成功响应的正文中断；计为 network
+	failureIgnored                  // 上游的非错误状态（如 3xx）：既不计数也不清零
+	failureGitHubDenial             // GitHub OAuth 明确拒绝：只计请求与失败统计
 )
 
 // markFailure 在响应写入器链上标记本次请求的失败性质（见 poolAccount.record）。

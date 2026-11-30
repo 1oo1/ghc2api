@@ -36,16 +36,17 @@ JSON 名为小驼峰（如 `remainingFraction`、`observedAt`），完整定义�
 
 ## 获取与节流
 
-`(*Service).fetchQuota(ctx) (Quota, error)` 请求 GitHub `/copilot_internal/user`：2xx 解析并设置 `ObservedAt`；429 或带 `Retry-After` 的 403 返回 `errQuotaRateLimited`（用 `errors.Is` 判断）；其他非 2xx 返回 `*upstreamError`；2xx 但正文非法返回解析错误。
+`(*Service).fetchQuota(ctx) (Quota, error)` 请求 GitHub `/copilot_internal/user`。GitHub OAuth 明确拒绝或退避命中时返回 `*githubDenial`。普通 429 或带 `Retry-After` 的普通 403 返回 `errQuotaRateLimited`（用 `errors.Is` 判断）。其他非 2xx 返回 `*upstreamError`。2xx 解析响应并设置 `ObservedAt`，正文非法时返回解析错误。
 
 - 按账号 `checkedAt`（最近一次**尝试**）节流：距上次尝试不足刷新间隔（`quota_refresh_interval`，默认 1 小时，见 `config.md`；账号的值为 `Service.quotaRefreshInterval`）不重复请求（强制刷新除外），失败和超时也算一次尝试。
 - 调用方取消（`context.Canceled`）不算尝试：不更新 `checkedAt`、不写 `quota_error`，下次列表请求或后台轮询（最迟一分钟后）重新请求。
 - 限流：保留旧数据并 `Stale=true`；其他失败保留旧数据并设 `quota_error`（无旧数据则只设 `quota_error`）。
+- GitHub OAuth 明确拒绝和退避命中沿用限流展示，旧数据在内存中标记为 `Stale`，保留原 `checkedAt` 与 `quota.json`。强制刷新也遵守账号退避。达到期限后按正常刷新间隔恢复访问，见 `upstream.md`。
 
 ## 刷新入口
 
 - `GET /v0/management/accounts`：对从未获取或距上次尝试已超过刷新间隔的账号并发刷新，总超时 `quotaRefreshTimeout`（10 秒）；失败不影响 200。
-- `POST /v0/management/quota/refresh`（强制刷新，忽略节流）：429 返回 200 + `Stale`；其他错误有旧数据返回 200 + 非空 `quota_error`，无旧数据返回 502；超时按其他错误处理，`quota_error="额度查询超时"`（固定中文，不含上游细节）。
+- `POST /v0/management/quota/refresh`（强制刷新，忽略常规节流）在限流、GitHub OAuth 明确拒绝或退避命中时返回 200，已有快照标为 `Stale`。其他错误在有旧数据时返回 200 和 `quota_error`，无旧数据时返回 502。超时按其他错误处理，`quota_error="额度查询超时"`。
 - 新增账号（导入或设备登录，见 `management.md`）：入池后立即异步强制刷新一次（`poolAccount.refreshAsync(0)`，不节流，因此即使从缓存恢复了较新的 `checked_at` 也会刷新）；不阻塞导入或登录的成功响应，失败只记入 `quota_error`。
 - 超时时长为包级变量 `var quotaRefreshTimeout = 10 * time.Second`（测试可临时改小，不得改为常量）。
 - 后台定时刷新（`RunQuotaRefresh`）、请求失败后的异步刷新与新增账号后的异步刷新，都复用上述 `refresh` 与超时，见下节。
@@ -61,14 +62,14 @@ JSON 名为小驼峰（如 `remainingFraction`、`observedAt`），完整定义�
 ### 错误触发刷新
 
 - 账号处理请求失败（响应状态 ≥400 且不是 429，或会话获取失败且不是上游 429）时，异步强制刷新该账号的额度（`poolAccount.refreshAfterError`，它以节流间隔调用 `refreshAsync`，`quota.go`）。触发点：`poolAccount.record`（经 `Pool.serve` 处理结束后，客户端未取消时）与 `Pool.pickSession` 中会话获取失败的分支。
-- 客户端断开造成的失败（`context.Canceled`）不触发；429 是限流，不触发刷新（429 本身按连续错误计数，见 `pool.md`）。
+- 客户端断开、限流、GitHub OAuth 明确拒绝和退避命中都跳过错误触发的刷新。普通 429 按连续错误计数，见 `pool.md`。
 - 节流：距上次尝试不足 `var quotaErrorRefreshInterval = time.Minute`（测试可临时修改，不得改为常量）不触发。同一账号已有异步刷新进行中（`quotaCache.refreshing`，错误触发与新增账号共用）时不再发起，因此单账号会话失败时两处触发只刷新一次。该标志不约束后台定时刷新与控制台列表刷新（非强制）：它们互相之间、以及与异步刷新之间没有在途保护，同一账号偶尔会并发请求一次上游（最长持续一次刷新的超时 10 秒，不会累积）。
 - 429 不触发刷新：Copilot 若以 429 表示额度耗尽，该账号的 429 只计入连续错误（连续第 3 次才冷却，冷却时长为 `account_cooldown`，缺省 2 小时，见 `pool.md`），耗尽状态要等下一次后台刷新（最长一个刷新间隔）才能被识别。
 - 异步执行，不阻塞响应；使用独立于请求的 context（超时 `quotaRefreshTimeout`），客户端断开不影响刷新。结果照常在 `quotaCache.mu` 内更新 `checkedAt` 与额度并写入 `quota.json`，因此刷新得到的耗尽额度立即影响后续选择（见 `pool.md`）。
 
 ## 持久化
 
-- 每次有结果的刷新（成功、429、其他错误含超时）后，经 `writeCache("quota", ...)` 把 `{"quota","checked_at","error"}` 写入账号缓存目录 `<缓存根>/<账号哈希>/quota.json`（`0600`，在 `quotaCache.mu` 内写盘）；无数据/无错误时省略对应字段；调用方取消不写；写失败只记 Warn。
+- 成功、普通限流和其他可缓存的失败（含超时）后，经 `writeCache("quota", ...)` 把 `{"quota","checked_at","error"}` 写入账号缓存目录 `<缓存根>/<账号哈希>/quota.json`（`0600`，在 `quotaCache.mu` 内写盘）；无数据/无错误时省略对应字段；调用方取消不写；写失败只记 Warn。
 - `newPoolAccount` 时恢复额度、`checked_at`、`error`：文件不存在静默忽略；损坏或超过 8 MiB 记 Warn（不含 token）并按无缓存处理；`checked_at` 晚于当前时间视为无效（立即允许刷新），额度与 `error` 仍恢复。因此刷新间隔的节流跨重启生效。恢复的额度同时决定耗尽判断（见 `pool.md`），重启后耗尽的账号仍按缓存跳过。
 - 删除账号后不重建缓存目录；无缓存目录时额度只在内存。
 - 测试可读 `(*poolAccount).quota`（`quotaCache`）及其 `snapshot() (*Quota, string)`。
