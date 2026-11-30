@@ -109,9 +109,12 @@ func parseDingDingMobiles(node yaml.Node) (map[string]string, error) {
 		key, users := node.Content[i], node.Content[i+1]
 		mobile := strings.TrimSpace(key.Value)
 		digits := strings.TrimPrefix(mobile, "+")
-		// 手机号按标量原文读取，保留未加引号的前导 + 和 0。
-		if key.Kind != yaml.ScalarNode || digits == "" || strings.Trim(digits, "0123456789") != "" || seen[mobile] {
-			return nil, errors.New("dingding-user-ghcs 的手机号必须是不重复的数字字符串，可带前导 +")
+		countryCode, localNumber, hasSeparator := strings.Cut(digits, "-")
+		// 手机号按标量原文读取，保留前导 +、0 和国家区号分隔符。
+		if key.Kind != yaml.ScalarNode || countryCode == "" || strings.Trim(countryCode, "0123456789") != "" ||
+			(hasSeparator && (!strings.HasPrefix(mobile, "+") || localNumber == "" || strings.Trim(localNumber, "0123456789") != "" ||
+				strings.Contains(localNumber, "-"))) || seen[mobile] {
+			return nil, errors.New("dingding-user-ghcs 的手机号必须是不重复的数字字符串，可使用 +86-手机号 格式")
 		}
 		seen[mobile] = true
 		if users.Kind != yaml.SequenceNode || users.ShortTag() != "!!seq" {

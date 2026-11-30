@@ -63,11 +63,11 @@ dingding-robot:
   webhook: "https://oapi.dingtalk.com/robot/send?access_token=REPLACE_ME"
   secret: "REPLACE_ME"
 dingding-user-ghcs:
-  "+12025550123": [alice, bob]
+  "+86-13211112222": [alice, bob]
 ```
 
 - 默认关闭。启用时填写钉钉自定义机器人完整 HTTPS webhook（含 `access_token`）和加签密钥。两项均为空时关闭。机器人配置可从钉钉群内的自定义机器人设置中取得。[钉钉自定义机器人接入](https://open.dingtalk.com/document/robots/custom-robot-access) · [加签设置](https://open.dingtalk.com/document/robots/customize-robot-security-settings)
-- 手机号可带前导 `+`，配置中可用引号保留其文本形式。同一手机号可负责多个 GitHub 账号，每个账号只能映射一个手机号。账号匹配忽略大小写及首尾空白。纯数字等容易被 YAML 解析成其他类型的用户名请加引号。启动前可预配待导入的账号。
+- 手机号可以是纯数字，也可以使用前导 `+`，并支持 `+86-手机号` 形式的国家区号分隔符；配置中可用引号保留其文本形式。同一手机号可负责多个 GitHub 账号，每个账号只能映射一个手机号。账号匹配忽略大小写及首尾空白。纯数字等容易被 YAML 解析成其他类型的用户名请加引号。启动前可预配待导入的账号。
 - 账号因实际收到上游 402 而新进入冷却时，后台最多尝试投递一次，并只 @ 对应手机号。未映射的账号跳过，同一轮冷却去重。通知会提示负责人确认支付，并附上 [GitHub AI 用量账单页面](https://github.com/settings/billing/ai_usage)。
 - 修改 `dingding-robot` 或 `dingding-user-ghcs` 后需重启。配置项和账号列表的排列顺序不影响差异判断。
 

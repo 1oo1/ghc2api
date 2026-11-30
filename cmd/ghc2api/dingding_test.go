@@ -40,6 +40,7 @@ func TestDingDingConfigValidation(t *testing.T) {
 	for _, tc := range []struct{ name, yaml, field string }{
 		{"全空", dingRobot + ": {webhook: '', secret: ''}", ""},
 		{"预配账号", dingRobotYAML + dingUsers + ": {'" + dingPhone + "': [' Alice ', mona-cat_octo]}", ""},
+		{"国家区号号码", dingRobotYAML + dingUsers + ": {'+86-" + dingPhone + "': [alice]}", ""},
 		{"缺少密钥", dingRobot + ": {webhook: '" + dingWebhook + "'}", "secret"},
 		{"缺少地址", dingRobot + ": {secret: " + dingSecret + "}", "webhook"},
 		{"非HTTPS", strings.Replace(dingRobotYAML, "https:", "http:", 1), "webhook"},
@@ -55,6 +56,10 @@ func TestDingDingConfigValidation(t *testing.T) {
 		{"列表元素类型", dingUsers + ": {'" + dingPhone + "': [[" + dingSecret + "]]}", dingUsers},
 		{"非法账号", dingUsers + ": {'" + dingPhone + "': ['alice/bob']}", dingUsers},
 		{"重复号码", dingUsers + ": {'" + dingPhone + "': [alice], '" + dingPhone + "': [bob]}", dingUsers},
+		{"多个分隔符", dingUsers + ": {'+86-132-11112222': [alice]}", dingUsers},
+		{"缺少加号", dingUsers + ": {'86-" + dingPhone + "': [alice]}", dingUsers},
+		{"空国家区号", dingUsers + ": {'+-13211112222': [alice]}", dingUsers},
+		{"空本地号码", dingUsers + ": {'+86-': [alice]}", dingUsers},
 		{"账号归属歧义", dingUsers + ": {'" + dingPhone + "': [alice], '" + dingOtherPhone + "': [' ALICE ']}", dingUsers},
 		{"其他字段仍严格校验", dingRobotYAML + "unknown_dingding_test_field: true", "unknown_dingding_test_field"},
 	} {
@@ -272,6 +277,7 @@ func TestDingDingAccountRouting(t *testing.T) {
 		{"旧配置启动账号", "alice", "", chat, "", http.StatusPaymentRequired},
 		{"旧配置导入账号", "", "", chat, "", http.StatusPaymentRequired},
 		{"启动账号生成失败", "alice", configured, chat, dingPhone, http.StatusPaymentRequired},
+		{"国家区号号码通知", "alice", strings.Replace(configured, dingPhone, "+86-"+dingPhone, 1), chat, "+86-" + dingPhone, http.StatusPaymentRequired},
 		{"管理导入同一负责人", "", configured, chat, dingPhone, http.StatusPaymentRequired},
 		{"会话交换失败", "bob", configured, session, dingOtherPhone, http.StatusPaymentRequired},
 		{"模型列表失败", "bob", configured, models, dingOtherPhone, http.StatusPaymentRequired},

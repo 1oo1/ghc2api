@@ -58,7 +58,7 @@ account_cooldown: "2h"
 #   webhook: "https://oapi.dingtalk.com/robot/send?access_token=REPLACE_ME"
 #   secret: "REPLACE_ME"
 # dingding-user-ghcs:
-#   "+12025550123": [alice, bob]
+#   "+86-13211112222": [alice, bob]
 
 # 同时处理的生成请求数上限（chat completions、responses、messages），必须是大于等于 0 的整数，默认 32；0 表示不限制。
 # 写成空值（max_concurrent_requests: 即 YAML null）时按未设置处理，取 32。
