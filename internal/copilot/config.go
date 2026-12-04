@@ -101,7 +101,7 @@ func validateAPI(endpoint, host string) (string, error) {
 func safeClient(client *http.Client) *http.Client {
 	if client == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.ResponseHeaderTimeout = time.Minute
+		transport.ResponseHeaderTimeout = 2 * time.Minute
 		client = &http.Client{Transport: transport}
 	}
 	copy := *client

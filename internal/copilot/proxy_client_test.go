@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // proxyPingServer 返回一个对任何路径回复 pong 的 TLS 服务器，作为 SOCKS5 服务器转发的终点。
@@ -183,6 +184,22 @@ func TestProxyClientEmptyProxyEqualsSafeClient(t *testing.T) {
 	}
 	if got, err := proxyClient(nil, ""); err != nil || got == nil {
 		t.Fatalf("proxyClient(nil, \"\") = %v, %v; want 默认客户端", got, err)
+	}
+}
+
+func TestDefaultUpstreamResponseHeaderTimeout(t *testing.T) {
+	for _, proxy := range []string{"", "socks5://127.0.0.1:1080"} {
+		client, err := proxyClient(nil, proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport := client.Transport.(*http.Transport)
+		if got := transport.ResponseHeaderTimeout; got != 2*time.Minute {
+			t.Errorf("proxy=%q ResponseHeaderTimeout = %v, want 2m", proxy, got)
+		}
+		if client.Timeout != 0 {
+			t.Errorf("proxy=%q Client.Timeout = %v, want 0 for streaming", proxy, client.Timeout)
+		}
 	}
 }
 
