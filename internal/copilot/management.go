@@ -209,13 +209,14 @@ func (p *Pool) handleImportAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
-	login, err := verifyGitHubAccount(ctx, client, host, token)
+	verified, err := verifyGitHubAccount(ctx, client, host, token)
 	cancel()
 	closeProxyClient(client, proxy)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	login := verified.login
 	if user := strings.TrimSpace(req.Credential.User); user != "" && !strings.EqualFold(user, login) {
 		writeError(w, http.StatusBadRequest, "凭证中的用户名与 GitHub 登录名不一致")
 		return
@@ -224,7 +225,7 @@ func (p *Pool) handleImportAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "GitHub 登录名不是合法的用户名，不能用作凭证文件名")
 		return
 	}
-	account, err := p.addVerifiedAccount(token, host, login, proxy)
+	account, err := p.addVerifiedAccount(token, host, verified, proxy)
 	if errors.Is(err, errAccountExists) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
@@ -413,14 +414,19 @@ func (p *Pool) handleRefreshQuota(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, account.quotaErrorText(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, p.accountView(account))
+	view := p.accountView(account)
+	if errors.Is(err, context.DeadlineExceeded) {
+		view.QuotaError = account.quotaErrorText(err) // 包括在等待同账号的其他刷新时到期。
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 // addVerifiedAccount 保存已通过 GitHub 校验的凭证，并把账号追加到池末尾。新账号的优先级为 0。
 // 入池后立即在后台强制刷新一次额度（不阻塞调用方，失败只记入额度缓存），因此响应中的账号视图可能尚无额度。
 // 登录名（忽略大小写）或 Host+Token 已存在、凭证目录中已有同名文件时返回 errAccountExists，且不写入凭证。
 // 登录名须通过 ValidGitHubUserName，因为它会用作凭证文件名。proxy 是已校验的代理 URL，空表示直连。
-func (p *Pool) addVerifiedAccount(token, host, login, proxy string) (*poolAccount, error) {
+func (p *Pool) addVerifiedAccount(token, host string, verified verifiedAccount, proxy string) (*poolAccount, error) {
+	login := verified.login
 	if !ValidGitHubUserName(login) {
 		return nil, errors.New("GitHub 登录名不是合法的用户名，不能用作凭证文件名")
 	}
@@ -454,6 +460,15 @@ func (p *Pool) addVerifiedAccount(token, host, login, proxy string) (*poolAccoun
 		return nil, err
 	}
 	account := p.newAccount(service, id)
+	if verified.entitlement != (quotaEntitlement{}) {
+		e := verified.entitlement.withPrevious(account.quota.entitlement)
+		if account.quota.entitlement.plan() != e.plan() {
+			account.quota.data = nil // 旧套餐的额度窗口不适用于新套餐。
+		}
+		account.quota.entitlement = e
+		service.modelTier.Store(e.plan().tier)
+		account.saveQuotaLocked(context.Background()) // 账号尚未发布。
+	}
 	p.mu.Lock()
 	p.syncSettingsLocked(service) // 补上创建账号期间可能发生的 ApplySettings
 	p.accounts = append(p.accounts, account)

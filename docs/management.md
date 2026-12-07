@@ -107,7 +107,7 @@ JSON 字段名为 `id`、`user`、`host`、`disabled`、`priority`、`cooldown_u
 
 ## 导入账号
 
-校验 token 与 host（顶层 Host 非空时覆盖），用 token 请求 GitHub `/user` 得登录名，再请求 `/copilot_internal/user` 确认订阅（复用 `finishLogin`）。`credential.proxy` 非空时先校验格式（400），校验请求经该代理发出（代理不可达同样 400），成功后凭证文件含 `proxy`，新账号使用该代理。
+校验 token 与 host（顶层 Host 非空时覆盖），用 token 请求 GitHub `/user` 得登录名，再请求 `/copilot_internal/user` 确认订阅。入池前用这次响应的套餐与 SKU 初始化模型权限，后续额度刷新与设备登录共用这一规则。`credential.proxy` 非空时先校验格式（400），校验请求经该代理发出（代理不可达同样 400），成功后凭证文件含 `proxy`，新账号使用该代理。
 
 - 400：`user` 非空且与登录名不一致（忽略大小写）、登录名不合规、上游校验失败（消息不含 token）。
 - 409：登录名或 Host+Token 已在池中，或凭证目录已有同名文件。

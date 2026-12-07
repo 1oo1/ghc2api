@@ -16,11 +16,11 @@ const quotaTestIndividualBody = `{"copilot_plan":"individual","quota_reset_date"
 // quotaTestParse 解析额度正文，失败即终止测试。
 func quotaTestParse(t *testing.T, raw string) Quota {
 	t.Helper()
-	q, err := parseQuota([]byte(raw))
+	fields, err := decodeQuota([]byte(raw))
 	if err != nil {
 		t.Fatalf("parseQuota(%s) error = %v", raw, err)
 	}
-	return q
+	return fields.parseQuota(fields.entitlement())
 }
 
 // quotaTestBucket 返回指定 window 的额度桶；不存在时终止测试。
@@ -238,6 +238,7 @@ func TestParseQuotaResetTimeSources(t *testing.T) {
 // TestParseQuotaPlanNames 计划名由 copilot_plan 或 access_type_sku 映射；未知值没有订阅信息。
 func TestParseQuotaPlanNames(t *testing.T) {
 	for raw, want := range map[string]string{
+		`{"copilot_plan":"free"}`:                      "Copilot Free",
 		`{"copilot_plan":"individual"}`:                "Copilot Pro",
 		`{"copilot_plan":"individual_pro"}`:            "Copilot Pro+",
 		`{"copilot_plan":"individual_max"}`:            "Copilot Max",
@@ -257,7 +258,7 @@ func TestParseQuotaPlanNames(t *testing.T) {
 // TestParseQuotaRejectsNonObjectPayloads 顶层不是 JSON 对象时返回错误。
 func TestParseQuotaRejectsNonObjectPayloads(t *testing.T) {
 	for _, raw := range []string{"null", "[]", `"text"`, "12", "not json"} {
-		if _, err := parseQuota([]byte(raw)); err == nil {
+		if _, err := decodeQuota([]byte(raw)); err == nil {
 			t.Errorf("parseQuota(%q) 应返回错误", raw)
 		}
 	}
@@ -311,7 +312,9 @@ func TestFetchQuotaReadsCopilotUserEndpoint(t *testing.T) {
 	})
 	s := testService(t, Config{APIKey: testAPIKey, Token: "oauth-quota", Client: client})
 	before := time.Now()
-	q, err := s.fetchQuota(context.Background())
+	account := newPoolAccount(s, "alice")
+	err := account.refresh(context.Background(), true)
+	q, _ := account.quota.snapshot()
 	if err != nil {
 		t.Fatalf("fetchQuota() error = %v", err)
 	}
@@ -319,7 +322,7 @@ func TestFetchQuotaReadsCopilotUserEndpoint(t *testing.T) {
 	if got.path != "/copilot_internal/user" || got.authorization != "token oauth-quota" {
 		t.Fatalf("上游请求 = %+v, want GET /copilot_internal/user 使用 token 鉴权", got)
 	}
-	if got := quotaTestPlan(q); got != "Copilot Pro" {
+	if got := quotaTestPlan(*q); got != "Copilot Pro" {
 		t.Fatalf("计划名 = %q, want Copilot Pro", got)
 	}
 	if q.ObservedAt.Before(before) || q.ObservedAt.After(time.Now()) {
@@ -338,7 +341,7 @@ func TestFetchQuotaRateLimitedReturnsSentinel(t *testing.T) {
 	if !errors.Is(err, errQuotaRateLimited) {
 		t.Fatalf("fetchQuota() error = %v, want errQuotaRateLimited", err)
 	}
-	if q.Subscription != nil || len(q.Groups) != 0 {
+	if q != nil {
 		t.Fatalf("限流时不应返回数据: %+v", q)
 	}
 }

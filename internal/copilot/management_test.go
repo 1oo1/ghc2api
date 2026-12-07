@@ -24,7 +24,7 @@ const (
 )
 
 // mgmtQuotaBody 是默认的 /copilot_internal/user 正文：个人版（Copilot Pro），Premium 剩余 80%。
-const mgmtQuotaBody = `{"copilot_plan":"individual","quota_reset_date":"2026-11-01","quota_snapshots":{"premium_interactions":{"unlimited":false,"percent_remaining":80}}}`
+const mgmtQuotaBody = `{"copilot_plan":"individual","access_type_sku":"monthly_subscriber_quota","quota_reset_date":"2026-11-01","quota_snapshots":{"premium_interactions":{"unlimited":false,"percent_remaining":80}}}`
 
 // mgmtHold 让上游在某个环节（生成、session 交换、额度查询）阻塞，直到 free 被调用或请求被取消，
 // 用于构造“进行中的请求”与超时场景。

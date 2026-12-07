@@ -51,9 +51,10 @@ type Service struct {
 	session   session
 	modelsMu  contextMutex
 	models    modelList
-	// modelIDs 是 models 中模型 id 的快照（可见模型与隐藏 chat 模型），nil 表示列表未知；每次给 models 赋值时由 storeModels 更新，
-	// 读取无需 modelsMu（见 modelAvailability）。
-	modelIDs  atomic.Pointer[map[string]struct{}]
+	// modelIDs 记录可选模型的 id 与套餐限制，nil 表示列表未知。选号时结合当前套餐读取，无需等待模型刷新。
+	modelIDs  atomic.Pointer[modelIndex]
+	quota     quotaCache
+	modelTier liveString // 从本账号额度快照恢复或刷新，空串表示套餐未知。
 	refusedMu sync.Mutex
 	refused   map[string]refusedModel
 	// refusalSeq 在锁内递增，删除记录后也不重置，避免不同拒绝的版本相同。
@@ -122,6 +123,7 @@ func New(config Config) (*Service, error) {
 		logger: config.Logger, secrets: make(map[string]struct{}),
 		cacheDir:  cacheDir,
 		sessionMu: make(contextMutex, 1), modelsMu: make(contextMutex, 1),
+		quota: quotaCache{refreshMu: make(contextMutex, 1)},
 	}
 	service.modelsCacheTTL.Store(modelsCacheTTL)
 	service.quotaRefreshInterval.Store(quotaRefreshInterval)
@@ -131,6 +133,7 @@ func New(config Config) (*Service, error) {
 	for _, secret := range proxySecrets(config.Proxy) {
 		service.addSecret(secret)
 	}
+	service.restoreQuota()
 	return service, nil
 }
 
@@ -442,14 +445,14 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		return
 	}
 	// 模型列表失败时由上游判断手选模型是否可用。
-	list, modelErr := s.getModels(r.Context(), current)
+	list, modelErr := s.getModelsFor(r.Context(), current, model)
 	if modelErr != nil {
 		s.log(r.Context(), slog.LevelWarn, "读取模型列表失败", "error", s.redactString(modelErr.Error()))
 	}
 	if modelErr == nil {
 		endpoints := list.endpoints(model)
-		if endpoints == nil {
-			s.log(r.Context(), slog.LevelWarn, "所选模型不在模型列表中", "model", model)
+		if endpoints == nil || !list.RestrictedTo[model].allows(s.modelTier.Load()) {
+			s.log(r.Context(), slog.LevelWarn, "所选模型不存在或当前账号不可用", "model", model)
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("模型 %q 不存在或当前账号不可用", model))
 			return
 		}

@@ -45,6 +45,7 @@ var headerSessionSources = []sessionSource{
 var bodySessionSources = []sessionSource{
 	{"thread:", []string{"thread_id", "threadId", "metadata.thread_id"}},
 	{"session:", []string{
+		"labels.cascade_id",
 		"session_id", "sessionId", "sessionID", "child_session_id", "childSessionId",
 		"metadata.session_id", "metadata.sessionId", "metadata.sessionID", "metadata.child_session_id",
 		"extra_body.session_id", "extra_body.sessionId", "extra_body.sessionID",

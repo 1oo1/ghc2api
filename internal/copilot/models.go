@@ -16,11 +16,12 @@ import (
 var internalModel = regexp.MustCompile(`^(copilot-search|exec-agent|trajectory)|-(secondary|tertiary|4th|free-auto)$`)
 
 type model struct {
-	ID           string   `json:"id"`
-	Vendor       string   `json:"vendor"`
-	Picker       bool     `json:"model_picker_enabled"`
-	Category     string   `json:"model_picker_category"`
-	Endpoints    []string `json:"supported_endpoints"`
+	ID           string          `json:"id"`
+	Vendor       string          `json:"vendor"`
+	Picker       bool            `json:"model_picker_enabled"`
+	Category     string          `json:"model_picker_category"`
+	Endpoints    []string        `json:"supported_endpoints"`
+	Billing      json.RawMessage `json:"billing"`
 	Capabilities struct {
 		Type string `json:"type"`
 	} `json:"capabilities"`
@@ -30,15 +31,39 @@ type model struct {
 	} `json:"policy"`
 }
 
+// modelPlans 是 /models 的 billing.restricted_to。只有已知套餐与非空名单冲突时才排除模型。
+type modelPlans []string
+
+func (plans modelPlans) allows(tier string) bool {
+	return tier == "" || len(plans) == 0 || slices.Contains(plans, tier)
+}
+
+func (m model) recordPlanRestriction(restrictions map[string]modelPlans) {
+	var billing struct {
+		Plans modelPlans `json:"restricted_to"`
+	}
+	if len(m.Billing) > 0 && json.Unmarshal(m.Billing, &billing) == nil && len(billing.Plans) > 0 {
+		restrictions[m.ID] = billing.Plans
+	}
+}
+
+type modelIndex struct {
+	plans      map[string]modelPlans
+	unverified map[string]bool // 旧缓存中没有保留模型元数据的隐藏条目。
+}
+
 type modelList struct {
-	Data []json.RawMessage `json:"data"`
+	unverified map[string]bool
+	Data       []json.RawMessage `json:"data"`
 	// Endpoints 记录每个 chat 模型（含隐藏模型）支持的路径；旧缓存没有该字段。
 	Endpoints map[string][]string `json:"endpoints"`
 	Waiting   map[string]bool     `json:"waiting"`
 	// Disabled 记录策略明确不是 enabled 且没有条款的 chat 模型（不论是否内部 id、Experimental、picker 启用）：
 	// 它们不进可见列表，只在 Endpoints 里留有路径记录，账号并不能用，modelAvailability 据此不算它们 listed。旧缓存没有该字段，视为空。
 	Disabled map[string]bool `json:"disabled"`
-	At       time.Time       `json:"at"`
+	// 所有 chat 模型的套餐限制，包含只有路径记录的隐藏模型。新缓存即使没有限制也写入空对象。
+	RestrictedTo map[string]modelPlans `json:"restricted_to"`
+	At           time.Time             `json:"at"`
 }
 
 type refusedModel struct {
@@ -47,25 +72,43 @@ type refusedModel struct {
 }
 
 func (s *Service) getModels(ctx context.Context, current session) (modelList, error) {
+	return s.getModelsFor(ctx, current, "")
+}
+
+// restoreModels 只加载有效的磁盘列表。调用方持有 modelsMu，或账号尚未发布。
+func (s *Service) restoreModels(ctx context.Context) {
+	path := s.cacheFile("models")
+	if path == "" {
+		return
+	}
+	var cached modelList
+	if err := readCacheFile(path, &cached); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.log(ctx, slog.LevelWarn, "读取磁盘模型缓存失败", "error", s.redactString(err.Error()))
+		}
+		return
+	}
+	if modelCacheFresh(cached.At, s.modelsCacheTTL.Load()) {
+		s.storeModels(cached)
+		s.log(ctx, slog.LevelDebug, "复用磁盘中的 Copilot 模型列表", "model_count", len(cached.Data))
+	}
+}
+
+// getModelsFor 遇到旧缓存中的隐藏模型、且套餐已知时补取一次模型元数据。
+func (s *Service) getModelsFor(ctx context.Context, current session, id string) (modelList, error) {
+	if checked, ok := ctx.Value(modelCheckKey{}).(modelCheck); ok {
+		return checked.list, checked.err
+	}
 	if err := s.modelsMu.lock(ctx); err != nil {
 		return modelList{}, err
 	}
 	defer s.modelsMu.unlock()
-	if modelCacheFresh(s.models.At, s.modelsCacheTTL.Load()) {
+	if !modelCacheFresh(s.models.At, s.modelsCacheTTL.Load()) {
+		s.restoreModels(ctx)
+	}
+	if modelCacheFresh(s.models.At, s.modelsCacheTTL.Load()) && (!s.models.unverified[id] || s.modelTier.Load() == "") {
 		s.log(ctx, slog.LevelDebug, "复用缓存的 Copilot 模型列表", "model_count", len(s.models.Data))
 		return s.models, nil
-	}
-	if path := s.cacheFile("models"); path != "" {
-		var cached modelList
-		if err := readCacheFile(path, &cached); err == nil {
-			if modelCacheFresh(cached.At, s.modelsCacheTTL.Load()) {
-				s.storeModels(cached)
-				s.log(ctx, slog.LevelDebug, "复用磁盘中的 Copilot 模型列表", "model_count", len(cached.Data))
-				return cached, nil
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			s.log(ctx, slog.LevelWarn, "读取磁盘模型缓存失败", "error", s.redactString(err.Error()))
-		}
 	}
 	s.log(ctx, slog.LevelInfo, "开始刷新 Copilot 模型列表")
 	var wire struct {
@@ -75,12 +118,14 @@ func (s *Service) getModels(ctx context.Context, current session) (modelList, er
 		s.log(ctx, slog.LevelWarn, "刷新 Copilot 模型列表失败", "error", s.redactString(err.Error()))
 		return modelList{}, err
 	}
-	list := modelList{Data: []json.RawMessage{}, Endpoints: map[string][]string{}, Waiting: map[string]bool{}, Disabled: map[string]bool{}, At: time.Now()}
+	list := modelList{Data: []json.RawMessage{}, Endpoints: map[string][]string{}, Waiting: map[string]bool{},
+		Disabled: map[string]bool{}, RestrictedTo: map[string]modelPlans{}, At: time.Now()}
 	for _, raw := range wire.Data {
 		var m model
 		if json.Unmarshal(raw, &m) != nil || m.ID == "" || m.Capabilities.Type != "chat" {
 			continue
 		}
+		m.recordPlanRestriction(list.RestrictedTo)
 		if len(m.Endpoints) == 0 {
 			list.Endpoints[m.ID] = []string{"/chat/completions"}
 		} else {
@@ -117,7 +162,7 @@ func (s *Service) getModels(ctx context.Context, current session) (modelList, er
 	if err := s.writeCacheUnlessCooling("models", list); err != nil {
 		s.log(ctx, slog.LevelWarn, "写入磁盘模型缓存失败", "error", s.redactString(err.Error()))
 	}
-	s.log(ctx, slog.LevelInfo, "Copilot 模型列表刷新完成", "visible_count", len(list.Data))
+	s.log(ctx, slog.LevelInfo, "Copilot 模型列表刷新完成", "model_count", len(list.Data))
 	return list, nil
 }
 
@@ -138,35 +183,70 @@ func (s *Service) forgetModels(still func() bool) error {
 // （Data 中的模型，加上 Endpoints 中未被策略禁用（Disabled）的隐藏 chat 模型）。调用方须持有 modelsMu。
 // forgetModels 清空列表时自行把快照置回 nil；acceptTerms 只改 Waiting 与 At，不影响 id 集合，不需要更新快照。
 func (s *Service) storeModels(list modelList) {
-	s.models = list
-	ids := make(map[string]struct{}, len(list.Data)+len(list.Endpoints))
+	legacy := list.RestrictedTo == nil
+	if legacy {
+		list.RestrictedTo = make(map[string]modelPlans)
+		list.unverified = make(map[string]bool)
+	}
+	ids := make(map[string]modelPlans, len(list.Data)+len(list.Endpoints))
 	for _, raw := range list.Data {
 		var m model
 		if json.Unmarshal(raw, &m) == nil && m.ID != "" {
-			ids[m.ID] = struct{}{}
+			if legacy {
+				m.recordPlanRestriction(list.RestrictedTo)
+			}
+			ids[m.ID] = list.RestrictedTo[m.ID]
 		}
 	}
 	for id := range list.Endpoints {
+		if _, visible := ids[id]; legacy && !visible {
+			list.unverified[id] = true
+		}
 		if !list.Disabled[id] {
-			ids[id] = struct{}{}
+			ids[id] = list.RestrictedTo[id]
 		}
 	}
-	s.modelIDs.Store(&ids)
+	s.models = list
+	s.modelIDs.Store(&modelIndex{plans: ids, unverified: list.unverified})
 }
 
 // modelAvailability 报告账号最近一次加载的模型列表（不论是否过期）是否含有模型 id，供 Pool 选号时排除没有该模型的账号。
 // known 为 false 表示列表未知（从未加载，或已被 forgetModels 清空），此时 listed 无意义，调用方不应排除该账号；
-// listed 为 true 当且仅当 id 在可见列表中，或在隐藏 chat 模型中且未被策略禁用（Disabled），且账号当前未拒绝它（isRefused）。
+// listed 还要求模型允许账号已知的套餐，且账号当前未拒绝它（isRefused）。
 // 只读原子快照，不访问上游，也不等待 modelsMu：选号时持有 Pool.mu，不能被模型列表的刷新阻塞。
 func (s *Service) modelAvailability(id string) (listed, known bool) {
 	ids := s.modelIDs.Load()
 	if ids == nil {
 		return false, false
 	}
-	if _, ok := (*ids)[id]; !ok {
-		return false, true
+	plans, ok := ids.plans[id]
+	tier := s.modelTier.Load()
+	if ok && ids.unverified[id] && tier != "" {
+		return false, false
 	}
-	return !s.isRefused(id), true
+	return ok && plans.allows(tier) && !s.isRefused(id), true
+}
+
+type modelCheckKey struct{}
+
+type modelCheck struct {
+	list modelList
+	err  error
+}
+
+// checkModelPlan 在绑定前补齐未知的模型授权。生成校验可直接使用同一次查询的结果，包括失败结果。
+func (s *Service) checkModelPlan(ctx context.Context, current session, id string) (context.Context, bool) {
+	if id == "" || s.modelTier.Load() == "" {
+		return ctx, true
+	}
+	if listed, known := s.modelAvailability(id); known {
+		return ctx, listed
+	}
+	list, err := s.getModelsFor(ctx, current, id)
+	if err == nil && !list.RestrictedTo[id].allows(s.modelTier.Load()) {
+		return ctx, false
+	}
+	return context.WithValue(ctx, modelCheckKey{}, modelCheck{list: list, err: err}), true
 }
 
 func modelCacheFresh(at time.Time, ttl time.Duration) bool {
@@ -203,10 +283,11 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := make([]json.RawMessage, 0, len(list.Data))
+	tier := s.modelTier.Load()
 	for _, raw := range list.Data {
 		var m model
 		_ = json.Unmarshal(raw, &m)
-		if !s.isRefused(m.ID) {
+		if list.RestrictedTo[m.ID].allows(tier) && !s.isRefused(m.ID) {
 			data = append(data, raw)
 		}
 	}
@@ -219,7 +300,7 @@ func (s *Service) acceptTerms(ctx context.Context, current session, model string
 		return
 	}
 	defer s.modelsMu.unlock()
-	if !s.models.Waiting[model] {
+	if !s.models.Waiting[model] || !s.models.RestrictedTo[model].allows(s.modelTier.Load()) {
 		return
 	}
 	s.log(ctx, slog.LevelInfo, "开始接受模型使用条款", "model", model)

@@ -79,15 +79,17 @@ type poolAccount struct {
 	failures atomic.Uint64 // 其中响应状态 >= 400 的数量
 	lastUsed atomic.Int64  // 最近一次使用的 UnixNano，0 表示从未使用
 
-	quota quotaCache
+	quota *quotaCache
 }
 
-// newPoolAccount 为 Service 创建账号运行时状态，并从缓存目录恢复额度（见 restoreQuota）与未到期的冷却（见 restoreCooldown）。
+// newPoolAccount 为 Service 装配账号运行时状态，恢复冷却以及已知套餐对应的有效模型索引。
 // 冷却时长（跟随池的当前值）与会话绑定表由池在 Pool.newAccount 中填入。
 func newPoolAccount(service *Service, id string) *poolAccount {
-	account := &poolAccount{id: id, service: service, routes: service.routes(), cooldown: DefaultAccountCooldown, effects: new(cooldownEffects)}
-	account.restoreQuota()
+	account := &poolAccount{id: id, service: service, quota: &service.quota, routes: service.routes(), cooldown: DefaultAccountCooldown, effects: new(cooldownEffects)}
 	account.restoreCooldown(time.Now())
+	if service.modelTier.Load() != "" && service.available(time.Now()) {
+		service.restoreModels(context.Background())
+	}
 	// 生成请求拿到上游响应头后据此合并额度快照（见 Service.handleGeneration）；Service 与账号一一对应，创建时装配即可。
 	service.onResponseHeaders = account.applyQuotaHeaders
 	return account
@@ -432,28 +434,34 @@ func (p *Pool) pickSession(r *http.Request, key, model string) (sessionPick, err
 	var pick sessionPick
 	tried := map[*poolAccount]bool{}
 	for {
-		account := p.chooseFor(key, model, tried)
+		account, fallback := p.chooseFor(key, model, tried)
 		if account == nil {
 			return pick, nil
 		}
-		tried[account] = true
-		pick.ctx = p.accountContext(r.Context(), account)
-		pick.last = account
-		if _, err := account.service.getSession(pick.ctx); err != nil {
-			pick.err = err
-			if pick.ctx.Err() != nil {
+		ctx := p.accountContext(r.Context(), account)
+		current, err := account.service.getSession(ctx)
+		if err != nil {
+			tried[account] = true
+			pick = sessionPick{last: account, ctx: ctx, err: err}
+			if ctx.Err() != nil {
 				return pick, nil
 			}
-			p.noteSessionFailure(pick.ctx, key, account, err)
+			p.noteSessionFailure(ctx, key, account, err)
 			continue
+		}
+		ctx, allowed := account.service.checkModelPlan(ctx, current, model)
+		if ctx.Err() != nil {
+			return sessionPick{}, ctx.Err()
+		}
+		if !allowed && !fallback {
+			continue // 取 session 或补取模型元数据期间，此账号的资格发生了变化。
 		}
 		// 取得 session 之后账号可能已因另一个请求的错误进入冷却：冷却账号不得被绑定。
 		// 本次请求仍由它处理（它在冷却前已被选中，属于在途请求），之后的请求不会再选中它。
 		if account.service.available(time.Now()) {
-			p.bind(pick.ctx, key, account)
+			p.bind(ctx, key, account)
 		}
-		pick.account = account
-		return pick, nil
+		return sessionPick{account: account, ctx: ctx}, nil
 	}
 }
 
@@ -586,25 +594,28 @@ func (p *Pool) services() []*Service {
 
 // choose 选择处理本次请求的账号，不按模型过滤，等价于 chooseFor(key, "", tried)。
 func (p *Pool) choose(key string, tried map[*poolAccount]bool) *poolAccount {
-	return p.chooseFor(key, "", tried)
+	account, _ := p.chooseFor(key, "", tried)
+	return account
 }
 
 // chooseFor 在 chooseLocked 的基础上按请求的模型过滤账号：model 非空时，模型列表已知（known）却不含该模型（!listed）的账号
 // 在本次选择中视为排除（见 Service.modelAvailability），与已尝试（tried）的账号一样不参与分档、绑定上限、SWRR、creditsElsewhere，
 // 也不使用指向它的亲和绑定。排除后选不出账号时去掉模型排除再选一次，即没有该过滤时的行为：交给账号处理，由上游返回 400。
-// 被排除不等于已尝试，因此 tried 不记录它们，回退时仍可选。列表未知的账号不被排除；model 为空（模型列表、无效请求体）时不过滤。
-func (p *Pool) chooseFor(key, model string, tried map[*poolAccount]bool) *poolAccount {
+// 回退选择时 fallback 为 true，可直接交给该账号返回模型校验结果。被排除的账号仍可参与回退。
+// 列表未知的账号不被排除；model 为空（模型列表、无效请求体）时不过滤。
+func (p *Pool) chooseFor(key, model string, tried map[*poolAccount]bool) (account *poolAccount, fallback bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	if model != "" {
 		if skip := p.skipLackingModelLocked(model, tried); skip != nil {
 			if account := p.chooseLocked(key, now, skip); account != nil {
-				return account
+				return account, false
 			}
+			return p.chooseLocked(key, now, tried), true
 		}
 	}
-	return p.chooseLocked(key, now, tried)
+	return p.chooseLocked(key, now, tried), false
 }
 
 // skipLackingModelLocked 返回在 tried 之外再加上列表已知却没有 model 的账号的排除集合；没有账号被排除时返回 nil。调用方须持有 p.mu。

@@ -9,12 +9,13 @@ type Quota struct { Subscription *QuotaSubscription; Groups []QuotaGroup; Summar
 type QuotaGroup struct { DisplayName string; Buckets []QuotaBucket }
 type QuotaBucket struct { Window, Description string; RemainingFraction float64; ResetTime string; Entitlement float64 /* 仅 additional_budget 桶 */ }
 type QuotaMetric struct { Key, Label string; Value float64; Format string }
-parseQuota(raw []byte) (Quota, error)
+func (account quotaFields) parseQuota(entitlement quotaEntitlement) Quota
 ```
 
 JSON 名为小驼峰（如 `remainingFraction`、`observedAt`），完整定义见 `quota.go`。解析规则：
 
 - 计划名由 `access_type_sku`/`copilot_plan` 映射。`token_based_billing=true` 时主额度为 `credits`/`Credits`，否则 `premium_requests`/`Premium requests`；Copilot Free 用 `chat` 快照（`Chat messages`，`token_based_billing=true` 时仍为 `credits`），无该快照时由 `monthly_quotas.chat` 与 `limited_user_quotas.chat` 计算。
+- 模型列表与选号复用额度快照中的订阅。Free（含 `copilot_plan=free`）、Student、Pro、Pro+、Max、Business、Enterprise 分别对应 `billing.restricted_to` 的 `free`、`edu`、`pro`、`pro_plus`、`max`、`business`、`enterprise`。模型授权分别保留账号最近一次收到的 `copilot_plan` 和 `access_type_sku`。额度刷新缺少其中一项时沿用该字段的旧值，教育和免费 SKU 优先于计划名。模型授权、额度窗口与生成响应头均按同一有效套餐处理。
 - `unlimited=true` 不产生 bucket（例外见下条）；`credits_used`（`has_quota` 缺失或为 true）输出到 Summary（`Key=credits_used`、`Label=Credits Used`、`Format=number`）。
 - Premium 快照取 `quota_snapshots.premium_models`，缺失（或不是对象）时整体回退 `premium_interactions`；回退是对象级的，`premium_models` 存在但字段缺失时不借用 `premium_interactions` 的字段。下文的 Premium 主额度、组织共享额度与 Additional Budget 都使用选中的快照。
 - 组织共享 Premium 额度用完：非 Copilot Free 账号的 Premium 快照为 `unlimited=true` 且 `has_quota` 明确为 `false` 时，视为组织共享额度已用完（VS Code 会暂停该席位，见 magpie #1063），输出剩余比例为 0 的主额度 bucket（窗口与名称同上，重置时间按下述规则），因此账号进入"无 Credits"档，重置时间可解析时按耗尽跳过（见 `pool.md`）。例外：该快照 `overage_permitted=true` 且 `copilot_plan` 不是 `business`/`enterprise`（不区分大小写）时仍不产生 bucket。
@@ -36,9 +37,10 @@ JSON 名为小驼峰（如 `remainingFraction`、`observedAt`），完整定义�
 
 ## 获取与节流
 
-`(*Service).fetchQuota(ctx) (Quota, error)` 请求 GitHub `/copilot_internal/user`。GitHub OAuth 明确拒绝或退避命中时返回 `*githubDenial`。普通 429 或带 `Retry-After` 的普通 403 返回 `errQuotaRateLimited`（用 `errors.Is` 判断）。其他非 2xx 返回 `*upstreamError`。2xx 解析响应并设置 `ObservedAt`，正文非法时返回解析错误。
+`(*Service).fetchQuota(ctx) (quotaFields, error)` 请求 GitHub `/copilot_internal/user`。GitHub OAuth 明确拒绝或退避命中时返回 `*githubDenial`。普通 429 或带 `Retry-After` 的普通 403 返回 `errQuotaRateLimited`（用 `errors.Is` 判断）。其他非 2xx 返回 `*upstreamError`。2xx 解码顶层 JSON 对象，正文非法时返回解析错误。成功提交刷新结果时设置 `ObservedAt`。
 
 - 按账号 `checkedAt`（最近一次**尝试**）节流：距上次尝试不足刷新间隔（`quota_refresh_interval`，默认 1 小时，见 `config.md`；账号的值为 `Service.quotaRefreshInterval`）不重复请求（强制刷新除外），失败和超时也算一次尝试。
+- 同一账号逐次请求上游并合并额度与套餐字段。普通查询先看缓存，排队后再检查一次。强制刷新各自取得结果，等待时间计入请求超时。不同账号可并发刷新。
 - 调用方取消（`context.Canceled`）不算尝试：不更新 `checkedAt`、不写 `quota_error`，下次列表请求或后台轮询（最迟一分钟后）重新请求。
 - 限流：保留旧数据并 `Stale=true`；其他失败保留旧数据并设 `quota_error`（无旧数据则只设 `quota_error`）。
 - GitHub OAuth 明确拒绝和退避命中沿用限流展示，旧数据在内存中标记为 `Stale`，保留原 `checkedAt` 与 `quota.json`。强制刷新也遵守账号退避。达到期限后按正常刷新间隔恢复访问，见 `upstream.md`。
@@ -63,14 +65,14 @@ JSON 名为小驼峰（如 `remainingFraction`、`observedAt`），完整定义�
 
 - 账号处理请求失败（响应状态 ≥400 且不是 429，或会话获取失败且不是上游 429）时，异步强制刷新该账号的额度（`poolAccount.refreshAfterError`，它以节流间隔调用 `refreshAsync`，`quota.go`）。触发点：`poolAccount.record`（经 `Pool.serve` 处理结束后，客户端未取消时）与 `Pool.pickSession` 中会话获取失败的分支。
 - 客户端断开、限流、GitHub OAuth 明确拒绝和退避命中都跳过错误触发的刷新。普通 429 按连续错误计数，见 `pool.md`。
-- 节流：距上次尝试不足 `var quotaErrorRefreshInterval = time.Minute`（测试可临时修改，不得改为常量）不触发。同一账号已有异步刷新进行中（`quotaCache.refreshing`，错误触发与新增账号共用）时不再发起，因此单账号会话失败时两处触发只刷新一次。该标志不约束后台定时刷新与控制台列表刷新（非强制）：它们互相之间、以及与异步刷新之间没有在途保护，同一账号偶尔会并发请求一次上游（最长持续一次刷新的超时 10 秒，不会累积）。
+- 距上次尝试不足 `quotaErrorRefreshInterval`（默认一分钟）时跳过错误触发的刷新。错误触发与新增账号共用 `quotaCache.refreshing`，同一账号已有异步刷新时跳过后续触发。后台定时刷新与控制台列表查询遵循上述单账号刷新和缓存规则。
 - 429 不触发刷新：Copilot 若以 429 表示额度耗尽，该账号的 429 只计入连续错误（连续第 3 次才冷却，冷却时长为 `account_cooldown`，缺省 2 小时，见 `pool.md`），耗尽状态要等下一次后台刷新（最长一个刷新间隔）才能被识别。
 - 异步执行，不阻塞响应；使用独立于请求的 context（超时 `quotaRefreshTimeout`），客户端断开不影响刷新。结果照常在 `quotaCache.mu` 内更新 `checkedAt` 与额度并写入 `quota.json`，因此刷新得到的耗尽额度立即影响后续选择（见 `pool.md`）。
 
 ## 持久化
 
-- 成功、普通限流和其他可缓存的失败（含超时）后，经 `writeCache("quota", ...)` 把 `{"quota","checked_at","error"}` 写入账号缓存目录 `<缓存根>/<账号哈希>/quota.json`（`0600`，在 `quotaCache.mu` 内写盘）；无数据/无错误时省略对应字段；调用方取消不写；写失败只记 Warn。
-- `newPoolAccount` 时恢复额度、`checked_at`、`error`：文件不存在静默忽略；损坏或超过 8 MiB 记 Warn（不含 token）并按无缓存处理；`checked_at` 晚于当前时间视为无效（立即允许刷新），额度与 `error` 仍恢复。因此刷新间隔的节流跨重启生效。恢复的额度同时决定耗尽判断（见 `pool.md`），重启后耗尽的账号仍按缓存跳过。
+- 成功、普通限流和其他可缓存的失败（含超时）后，经 `writeCache("quota", ...)` 把额度、`checked_at`、`error` 与可选的模型授权字段 `model_entitlement` 写入账号缓存目录 `<缓存根>/<账号哈希>/quota.json`（`0600`，在 `quotaCache.mu` 内写盘）；无数据/无错误时省略对应字段；调用方取消不写；写失败只记 Warn。
+- 构造 `Service` 时恢复额度、`checked_at`、`error`：文件不存在静默忽略；损坏或超过 8 MiB 记 Warn（不含 token）并按无缓存处理；`checked_at` 晚于当前时间视为无效（立即允许刷新），额度与 `error` 仍恢复。因此刷新间隔的节流跨重启生效。旧版缓存从订阅展示名恢复当时的模型套餐，仅返回 `individual` 的部分刷新仍保留原有 Free 或 Student 身份。恢复的额度同时决定耗尽判断（见 `pool.md`），重启后耗尽的账号仍按缓存跳过。
 - 删除账号后不重建缓存目录；无缓存目录时额度只在内存。
 - 测试可读 `(*poolAccount).quota`（`quotaCache`）及其 `snapshot() (*Quota, string)`。
 

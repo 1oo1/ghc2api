@@ -73,25 +73,80 @@ type QuotaMetric struct {
 // quotaFields 是额度 JSON 对象的原始字段。每个字段单独解码，某个字段格式错误不影响其他字段。
 type quotaFields map[string]json.RawMessage
 
-// quotaPlanNames 把 copilot_plan 映射为展示用的计划名。
-var quotaPlanNames = map[string]string{
-	"individual_edu": "Copilot Student", "individual": "Copilot Pro", "individual_pro": "Copilot Pro+",
-	"individual_max": "Copilot Max", "business": "Copilot Business", "enterprise": "Copilot Enterprise",
+type quotaPlan struct{ name, tier string }
+
+// quotaPlans 以 copilot_plan 为键，同时给出展示名和 /models 使用的 billing.restricted_to 标识。
+var quotaPlans = map[string]quotaPlan{
+	"free":           {"Copilot Free", "free"},
+	"individual_edu": {"Copilot Student", "edu"},
+	"individual":     {"Copilot Pro", "pro"},
+	"individual_pro": {"Copilot Pro+", "pro_plus"},
+	"individual_max": {"Copilot Max", "max"},
+	"business":       {"Copilot Business", "business"},
+	"enterprise":     {"Copilot Enterprise", "enterprise"},
 }
 
-// parseQuota 解析 /copilot_internal/user 的响应。顶层不是 JSON 对象（含 null）时返回错误；
-// 单个字段缺失或格式错误只影响该字段对应的输出。返回值的 ObservedAt 由调用方设置。
-// 解析规则移植自 cpa-github-copilot，去掉了其中的 admission 字段。
-func parseQuota(raw []byte) (Quota, error) {
+type quotaEntitlement struct {
+	Plan       string `json:"copilot_plan,omitempty"`
+	SKU        string `json:"access_type_sku,omitempty"`
+	CanSignup  *bool  `json:"can_signup_for_limited,omitempty"`
+	LegacyPlan string `json:"legacy_plan,omitempty"` // 旧缓存只有 Free 或 Student 展示名，individual 本身不足以区分。
+}
+
+func (e quotaEntitlement) plan() quotaPlan {
+	switch e.SKU {
+	case "free_limited_copilot":
+		return quotaPlans["free"]
+	case "free_educational_quota":
+		return quotaPlans["individual_edu"]
+	}
+	if e.CanSignup != nil && *e.CanSignup {
+		return quotaPlan{}
+	}
+	if e.LegacyPlan != "" {
+		return quotaPlans[e.LegacyPlan]
+	}
+	return quotaPlans[e.Plan]
+}
+
+// withPrevious 保留本次 /copilot_internal/user 未提供的授权字段，显式的新套餐或 SKU 覆盖旧值。
+func (e quotaEntitlement) withPrevious(previous quotaEntitlement) quotaEntitlement {
+	if e.SKU == "" && (e.Plan == "" || e.Plan == "individual") {
+		e.LegacyPlan = previous.LegacyPlan
+	}
+	if e.Plan == "" {
+		e.Plan = previous.Plan
+	}
+	if e.SKU == "" {
+		e.SKU = previous.SKU
+	}
+	if e.CanSignup == nil {
+		e.CanSignup = previous.CanSignup
+	}
+	return e
+}
+
+// decodeQuota 校验额度响应为 JSON 对象。各字段在确定账号套餐后再分别解码。
+func decodeQuota(raw []byte) (quotaFields, error) {
 	var account quotaFields
-	if err := json.Unmarshal(raw, &account); err != nil {
-		return Quota{}, errors.New("Copilot 额度响应不是 JSON 对象")
+	if err := json.Unmarshal(raw, &account); err != nil || account == nil {
+		return nil, errors.New("Copilot 额度响应不是 JSON 对象")
 	}
-	if account == nil {
-		return Quota{}, errors.New("Copilot 额度响应不是 JSON 对象")
+	return account, nil
+}
+
+func (account quotaFields) entitlement() quotaEntitlement {
+	e := quotaEntitlement{Plan: strings.ToLower(account.text("copilot_plan")), SKU: account.text("access_type_sku")}
+	if signup, ok := account.boolean("can_signup_for_limited"); ok {
+		e.CanSignup = &signup
 	}
+	return e
+}
+
+// parseQuota 按合并后的套餐选择本次响应的额度窗口。响应头合并和账号权重使用同一份快照。
+func (account quotaFields) parseQuota(entitlement quotaEntitlement) Quota {
 	var q Quota
-	plan := quotaPlan(account)
+	plan := entitlement.plan().name
 	if plan != "" {
 		q.Subscription = &QuotaSubscription{Plan: plan, TierName: plan}
 	}
@@ -127,9 +182,8 @@ func parseQuota(raw []byte) (Quota, error) {
 		}
 		// 组织共享（pooled）Premium 额度用完时快照仍为 unlimited，但 has_quota=false，VS Code 会暂停该席位（magpie #1063）。
 		// 非组织套餐允许超额计费时不算用完。
-		copilotPlan := strings.ToLower(account.text("copilot_plan"))
 		overage, _ := selected.boolean("overage_permitted")
-		organization := copilotPlan == "business" || copilotPlan == "enterprise"
+		organization := entitlement.Plan == "business" || entitlement.Plan == "enterprise"
 		if plan != "Copilot Free" && hasKnown && !hasQuota && (!overage || organization) {
 			buckets = append(buckets, QuotaBucket{Window: window, Description: label, RemainingFraction: 0, ResetTime: reset})
 		}
@@ -153,31 +207,16 @@ func parseQuota(raw []byte) (Quota, error) {
 
 	// Additional Budget 只要 overage_count 与 overage_entitlement 都合法且额度大于 0 即输出，不影响主额度。
 	count, validCount := premium.number("overage_count")
-	entitlement, validEntitlement := premium.number("overage_entitlement")
-	if validCount && validEntitlement && entitlement > 0 {
+	budget, validEntitlement := premium.number("overage_entitlement")
+	if validCount && validEntitlement && budget > 0 {
 		buckets = append(buckets, QuotaBucket{Window: "additional_budget", Description: "Additional Budget",
-			RemainingFraction: max(0, 1-count/entitlement), ResetTime: quotaReset(premium, account),
-			Entitlement: entitlement})
+			RemainingFraction: max(0, 1-count/budget), ResetTime: quotaReset(premium, account),
+			Entitlement: budget})
 	}
 	if len(buckets) > 0 {
 		q.Groups = []QuotaGroup{{DisplayName: "GitHub Copilot", Buckets: buckets}}
 	}
-	return q, nil
-}
-
-// quotaPlan 由 access_type_sku 或 copilot_plan 得到计划名；无法识别时返回空字符串。
-func quotaPlan(account quotaFields) string {
-	switch account.text("access_type_sku") {
-	case "free_limited_copilot":
-		return "Copilot Free"
-	case "free_educational_quota":
-		return "Copilot Student"
-	}
-	// 可以申请限量版的账号，套餐信息不可靠，不展示计划名。
-	if account.isTrue("can_signup_for_limited") {
-		return ""
-	}
-	return quotaPlanNames[account.text("copilot_plan")]
+	return q
 }
 
 // quotaReset 返回额度重置时间：快照中的 quota_reset_at（Unix 秒）优先，其次是账号级的日期字段。
@@ -244,48 +283,45 @@ func (f quotaFields) number(key string) (float64, bool) {
 	return value, true
 }
 
-// fetchQuota 请求 /copilot_internal/user 获取额度，成功时设置 ObservedAt。
+// fetchQuota 请求 /copilot_internal/user 获取额度。
 // GitHub 明确拒绝或命中共享退避时返回 *githubDenial；普通限流返回 errQuotaRateLimited。
 // 其他非 2xx 返回 *upstreamError；2xx 但正文非法时返回解析错误。
-func (s *Service) fetchQuota(ctx context.Context) (Quota, error) {
+func (s *Service) fetchQuota(ctx context.Context) (quotaFields, error) {
 	if err := s.githubBackoff.blocked(ctx); err != nil {
-		return Quota{}, err
+		return nil, err
 	}
 	res, err := s.githubRequest(ctx, "/copilot_internal/user", true)
 	if err != nil {
-		return Quota{}, err
+		return nil, err
 	}
 	defer res.Body.Close()
 	data, err := readLimited(res.Body, maxMetadataBody)
 	if err != nil {
-		return Quota{}, err
+		return nil, err
 	}
 	if denial := s.githubBackoff.noteDenial(ctx, res, data); denial != nil {
-		return Quota{}, denial
+		return nil, denial
 	}
 	switch {
 	case res.StatusCode == http.StatusTooManyRequests,
 		res.StatusCode == http.StatusForbidden && res.Header.Get("Retry-After") != "":
 		// GitHub 对额度接口的限流有时以带 Retry-After 的 403 返回。
-		return Quota{}, errQuotaRateLimited
+		return nil, errQuotaRateLimited
 	case res.StatusCode/100 != 2:
-		return Quota{}, &upstreamError{res.StatusCode, data, res.Header}
+		return nil, &upstreamError{res.StatusCode, data, res.Header}
 	}
-	quota, err := parseQuota(data)
-	if err != nil {
-		return Quota{}, err
-	}
-	quota.ObservedAt = time.Now()
-	return quota, nil
+	return decodeQuota(data)
 }
 
-// quotaCache 保存账号最近一次的额度结果，由 poolAccount 持有。每次刷新后写入账号缓存目录的 quota.json，
+// quotaCache 保存账号最近一次的额度结果，由 Service 和对应的 poolAccount 共用。每次刷新后写入账号缓存目录的 quota.json，
 // 新建账号时从该文件恢复（见 restoreQuota），因此重启后仍遵守刷新间隔的节流。
 type quotaCache struct {
-	mu        sync.Mutex
-	data      *Quota    // 最近一次成功获取的额度；限流时保留旧值并标记 Stale
-	checkedAt time.Time // 最近一次尝试（成功或失败）的时间，用于刷新间隔内不重复请求
-	errText   string    // 最近一次刷新失败的说明（不含 token）；成功后清空
+	entitlement quotaEntitlement
+	refreshMu   contextMutex // 同一账号按顺序请求和合并授权，等候者可取消。读取额度快照不取这把锁。
+	mu          sync.Mutex
+	data        *Quota    // 最近一次成功获取的额度；限流时保留旧值并标记 Stale
+	checkedAt   time.Time // 最近一次尝试（成功或失败）的时间，用于刷新间隔内不重复请求
+	errText     string    // 最近一次刷新失败的说明（不含 token）；成功后清空
 	// retry 为 true 表示上一次刷新被调用方取消，它不算一次尝试，因此下一次列表刷新或后台轮询（最迟一分钟后）不受节流限制。
 	retry bool
 	// refreshing 为 true 表示异步刷新（见 refreshAsync）正在进行，同一账号同时只保留一个。
@@ -293,11 +329,12 @@ type quotaCache struct {
 	refreshing bool
 }
 
-// quotaFile 是 quota.json 的内容，字段名固定：额度（无数据时省略）、最近一次尝试的时间与失败说明（无错误时省略）。
+// quotaFile 保存额度、最近一次尝试的时间与错误，以及按账号累积的模型授权。
 type quotaFile struct {
-	Quota     *Quota    `json:"quota,omitempty"`
-	CheckedAt time.Time `json:"checked_at"`
-	Error     string    `json:"error,omitempty"`
+	Quota       *Quota           `json:"quota,omitempty"`
+	CheckedAt   time.Time        `json:"checked_at"`
+	Error       string           `json:"error,omitempty"`
+	Entitlement quotaEntitlement `json:"model_entitlement,omitzero"`
 }
 
 // snapshot 返回额度的副本与最近一次失败说明，供账号视图使用。
@@ -319,11 +356,17 @@ func (c *quotaCache) hasData() bool {
 	return c.data != nil
 }
 
+func (c *quotaCache) fresh(interval time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.retry && !c.checkedAt.IsZero() && time.Since(c.checkedAt) < interval
+}
+
 // restoreQuota 从账号缓存目录的 quota.json 恢复额度与最近一次尝试的结果，只在账号创建时调用（尚未被并发访问）。
 // 缓存目录为空或文件不存在时静默忽略；其他读取错误（损坏、超过大小限制、权限等）记录 Warn 后同样按没有缓存处理，不影响启动。
 // checked_at 晚于当前时间视为无效，按从未检查处理（零值，立即允许刷新），但额度与 error 文本仍照常恢复。
-func (a *poolAccount) restoreQuota() {
-	path := a.service.cacheFile("quota")
+func (s *Service) restoreQuota() {
+	path := s.cacheFile("quota")
 	if path == "" {
 		return
 	}
@@ -331,22 +374,37 @@ func (a *poolAccount) restoreQuota() {
 	if err := readCacheFile(path, &file); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			// 此处没有请求 ctx，使用 Background，日志落到 Service 默认 logger。
-			a.service.log(context.Background(), slog.LevelWarn, "读取额度缓存失败", "error", a.service.redactString(err.Error()))
+			s.log(context.Background(), slog.LevelWarn, "读取额度缓存失败", "error", s.redactString(err.Error()))
 		}
 		return
 	}
-	a.quota.data = file.Quota
-	a.quota.checkedAt = file.CheckedAt
-	if a.quota.checkedAt.After(time.Now()) {
-		a.quota.checkedAt = time.Time{}
+	s.quota.data = file.Quota
+	e := file.Entitlement
+	if q := file.Quota; e == (quotaEntitlement{}) && q != nil && q.Subscription != nil {
+		for key, plan := range quotaPlans {
+			if plan.name == q.Subscription.Plan {
+				if plan.tier == "free" || plan.tier == "edu" {
+					e.LegacyPlan = key
+				} else {
+					e.Plan = key
+				}
+				break
+			}
+		}
 	}
-	a.quota.errText = file.Error
+	s.quota.entitlement = e
+	s.modelTier.Store(e.plan().tier)
+	s.quota.checkedAt = file.CheckedAt
+	if s.quota.checkedAt.After(time.Now()) {
+		s.quota.checkedAt = time.Time{}
+	}
+	s.quota.errText = file.Error
 }
 
 // saveQuotaLocked 把当前额度状态写入 quota.json。调用方须持有 a.quota.mu，使并发刷新时文件内容总是最新状态。
 // 写入失败只记录告警，不影响刷新结果；账号已删除时 writeCache 直接跳过。
 func (a *poolAccount) saveQuotaLocked(ctx context.Context) {
-	file := quotaFile{Quota: a.quota.data, CheckedAt: a.quota.checkedAt, Error: a.quota.errText}
+	file := quotaFile{Quota: a.quota.data, CheckedAt: a.quota.checkedAt, Error: a.quota.errText, Entitlement: a.quota.entitlement}
 	if err := a.service.writeCache("quota", file); err != nil {
 		a.service.log(ctx, slog.LevelWarn, "写入额度缓存失败", "error", a.service.redactString(err.Error()))
 	}
@@ -356,25 +414,24 @@ func (a *poolAccount) saveQuotaLocked(ctx context.Context) {
 // 限流（429）保留旧数据并标记 Stale，不视为错误；其他错误保留旧数据并返回错误，由调用方决定如何展示。
 // 刷新结果写入 quota.json；调用方取消或遇到 GitHub 明确拒绝时保留原文件。
 func (a *poolAccount) refresh(ctx context.Context, force bool) error {
-	a.quota.mu.Lock()
-	fresh := !force && !a.quota.retry && !a.quota.checkedAt.IsZero() &&
-		time.Since(a.quota.checkedAt) < a.service.quotaRefreshInterval.Load()
-	a.quota.mu.Unlock()
-	if fresh {
+	if !force && a.quota.fresh(a.service.quotaRefreshInterval.Load()) {
 		return nil
 	}
-	quota, err := a.service.fetchQuota(ctx)
-	// 调用方主动取消（例如客户端断开）不是上游状态：不更新 checkedAt，也不写入错误；
-	// 只标记 retry，使下一次列表请求会重新请求上游。
-	if errors.Is(err, context.Canceled) {
-		a.quota.mu.Lock()
-		a.quota.retry = true
-		a.quota.mu.Unlock()
+	if err := a.quota.refreshMu.lock(ctx); err != nil {
 		return err
 	}
-
+	defer a.quota.refreshMu.unlock()
+	// 等待中的普通查询复用前一次刷新，强制查询各自获取结果。
+	if !force && a.quota.fresh(a.service.quotaRefreshInterval.Load()) {
+		return nil
+	}
+	fields, err := a.service.fetchQuota(ctx)
 	a.quota.mu.Lock()
 	defer a.quota.mu.Unlock()
+	if errors.Is(err, context.Canceled) {
+		a.quota.retry = true
+		return err
+	}
 	if isGitHubDenial(err) {
 		a.markQuotaStaleLocked()
 		return nil
@@ -384,7 +441,11 @@ func (a *poolAccount) refresh(ctx context.Context, force bool) error {
 	var result error
 	switch {
 	case err == nil:
+		a.quota.entitlement = fields.entitlement().withPrevious(a.quota.entitlement)
+		quota := fields.parseQuota(a.quota.entitlement)
+		quota.ObservedAt = a.quota.checkedAt
 		a.quota.data = &quota
+		a.service.modelTier.Store(a.quota.entitlement.plan().tier)
 		a.quota.errText = ""
 	case errors.Is(err, errQuotaRateLimited):
 		a.markQuotaStaleLocked()
@@ -425,7 +486,7 @@ func (a *poolAccount) refreshAfterError() {
 // refreshAsync 在后台强制刷新额度，不阻塞调用方，忽略 checked_at 的刷新间隔。
 // 距上次尝试不足 throttle 时不启动（throttle 为 0 表示不节流）；同一账号已有异步刷新进行中（refreshing）时也不启动。
 // 两项检查与设置 refreshing 在同一把锁内完成，因此并发调用至多启动一次刷新。
-// 后台定时刷新与列表刷新不设置 refreshing，与它们并发时可能多请求一次上游。
+// 后台定时刷新与列表刷新按 refresh 的单账号锁与常规节流规则执行。
 // 刷新使用独立于调用方的 context（总超时 quotaRefreshTimeout），调用方结束或客户端断开不影响它；结果照常写入缓存与 quota.json。
 func (a *poolAccount) refreshAsync(throttle time.Duration) {
 	a.quota.mu.Lock()

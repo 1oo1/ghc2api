@@ -168,21 +168,26 @@ func pollDeviceToken(ctx context.Context, client *http.Client, host string, devi
 	}
 }
 
-// verifyGitHubAccount 用 token 查询 GitHub 登录名，并确认 Copilot 订阅信息可以读取；返回登录名。
+type verifiedAccount struct {
+	login       string
+	entitlement quotaEntitlement
+}
+
+// verifyGitHubAccount 用 token 查询 GitHub 登录名，并确认 Copilot 订阅信息可以读取，同时保留已确认的套餐信息。
 // 错误信息不包含 token。
-func verifyGitHubAccount(ctx context.Context, client *http.Client, host, token string) (string, error) {
+func verifyGitHubAccount(ctx context.Context, client *http.Client, host, token string) (verifiedAccount, error) {
 	login, err := fetchGitHubLogin(ctx, client, host, token)
 	if err != nil {
-		return "", err
+		return verifiedAccount{}, err
 	}
-	var subscription map[string]json.RawMessage
+	var subscription quotaFields
 	if err := oauthJSON(ctx, client, http.MethodGet, githubBase(host)+"/copilot_internal/user", token, nil, &subscription); err != nil {
-		return "", fmt.Errorf("Copilot 订阅检查失败: %w", err)
+		return verifiedAccount{}, fmt.Errorf("Copilot 订阅检查失败: %w", err)
 	}
 	if subscription == nil {
-		return "", errors.New("GitHub 未返回 Copilot 订阅信息")
+		return verifiedAccount{}, errors.New("GitHub 未返回 Copilot 订阅信息")
 	}
-	return login, nil
+	return verifiedAccount{login: login, entitlement: subscription.entitlement()}, nil
 }
 
 // fetchGitHubLogin 用 token 请求 GitHub /user，返回登录名；不检查 Copilot 订阅（用于连通性验证）。
@@ -201,16 +206,16 @@ func fetchGitHubLogin(ctx context.Context, client *http.Client, host, token stri
 
 // finishLogin 校验 token 后保存凭证并输出结果；校验或保存失败时不写入凭证。
 func finishLogin(ctx context.Context, client *http.Client, host, path, token string, out io.Writer) error {
-	login, err := verifyGitHubAccount(ctx, client, host, token)
+	verified, err := verifyGitHubAccount(ctx, client, host, token)
 	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := SaveCredential(path, Credential{Token: token, User: login, Host: host}); err != nil {
+	if err := SaveCredential(path, Credential{Token: token, User: verified.login, Host: host}); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "账号 %s 登录成功，凭证已写入 %s\n", login, path)
+	_, err = fmt.Fprintf(out, "账号 %s 登录成功，凭证已写入 %s\n", verified.login, path)
 	return err
 }

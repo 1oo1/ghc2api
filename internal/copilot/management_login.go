@@ -128,11 +128,11 @@ func (p *Pool) finishDeviceLogin(device deviceCode, client *http.Client, proxy s
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	user, err := verifyGitHubAccount(ctx, client, p.config.Host, token)
+	verified, err := verifyGitHubAccount(ctx, client, p.config.Host, token)
 	if err != nil {
 		return nil, err
 	}
-	return p.addVerifiedAccount(token, p.config.Host, user, proxy)
+	return p.addVerifiedAccount(token, p.config.Host, verified, proxy)
 }
 
 // pruneLoginsLocked 删除已结束超过 deviceLoginTTL 的登录状态。调用方须持有 p.loginMu。

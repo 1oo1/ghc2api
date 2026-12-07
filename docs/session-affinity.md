@@ -17,7 +17,7 @@
   2. 请求体 `metadata.user_id`（字符串，裁剪空白）中的 Claude Code 会话：以 `{` 开头时取 JSON 的 `session_id`，否则匹配旧格式 `_session_([a-f0-9-]+)$` → `claude:`。请求头与 metadata 中的同一会话得到同一键；
   3. Codex → `codex:`：会话 ID（请求头 `Session-Id`、`Session_id`、`X-Codex-Turn-Metadata` JSON 的 `session_id`）优先，没有时取线程 ID（`Thread-Id`、`Thread_id`、turn metadata 的 `thread_id`）。子代理与主会话共用会话 ID，因此落到同一账号；
   4. 通用请求头：`X-Http-Session-Id` → `agy:`，`X-Session-ID` → `header:`，`X-Session-Affinity`（OpenCode）→ `affinity:`，`X-Slot-Session-Id`（pi）→ `slot:`，`X-Task-ID`/`X-Task_ID` → `task:`，`X-Conversation-Id` → `conv:`，`X-Thread-Id` → `thread:`，`X-Client-Request-Id` → `clientreq:`。`X-Agent-Task-Id` 与 `X-Request-Id` 不作为会话信号（VS Code Copilot（BYOK）把二者设为每轮用户消息都不同的 ID，会拆散亲和），请求回落到请求体来源或内容兜底；
-  5. 请求体字段（`a.b` 为 a 对象下的 b）：`thread_id`、`threadId`、`metadata.thread_id` → `thread:`；`session_id`、`sessionId`、`sessionID`、`child_session_id`、`childSessionId` 及其在 `metadata.`、`extra_body.` 下的部分别名 → `session:`；`task_id`、`action_id` 等任务字段（同样含部分 `metadata.`、`extra_body.` 别名）→ `task:`；`prompt_cache_key`、`promptCacheKey` → `pck:`；`conversation.id` 或字符串 `conversation` → `conv:`；未识别出 Claude 会话的 `metadata.user_id` 整串 → `user:`；`conversation_id`、`chat_id` 等 → `conv:`。完整字段表见 `affinity_key.go` 的 `bodySessionSources`；
+  5. 请求体字段（`a.b` 为 a 对象下的 b）：`thread_id`、`threadId`、`metadata.thread_id` → `thread:`；`labels.cascade_id`（Antigravity）优先于 `session_id`、`sessionId`、`sessionID`、`child_session_id`、`childSessionId` 及其在 `metadata.`、`extra_body.` 下的部分别名 → `session:`；`task_id`、`action_id` 等任务字段（同样含部分 `metadata.`、`extra_body.` 别名）→ `task:`；`prompt_cache_key`、`promptCacheKey` → `pck:`；`conversation.id` 或字符串 `conversation` → `conv:`；未识别出 Claude 会话的 `metadata.user_id` 整串 → `user:`；`conversation_id`、`chat_id` 等 → `conv:`。完整字段表见 `affinity_key.go` 的 `bodySessionSources`；
   6. 兜底：第一条 user 消息文本（content 为字符串或按序拼接的 `type=text` 片段；Responses 的 `input` 为字符串或 `input[]` 第一条 user 项）。无 user 消息则无信号。兜底为 `content\x00` + `hex(sha256(文本))`，不含 `model`，与显式 ID 互不混淆。
 - 显式 ID 的规范化（同 cpa `NormalizeExplicitID`）：含控制字符无效；裁剪空白后为空或超过 256 字节无效；不要求 UUID、不做大小写归一。无效等同于不存在，继续检查下一来源。请求头名大小写不敏感，同名多值取第一个有效值；请求体字段只接受 JSON 字符串。
 - 前缀相同、ID 相同的不同来源得到同一键（如请求头 `X-Task-ID` 与请求体 `task_id`）；前缀不同则键不同。
@@ -36,7 +36,7 @@
 - 成功取得 session 后，把键绑定（或续期）到最终使用的账号；绑定账号 session 失败则计入其错误（连续失败达到冷却条件时进入冷却）并切换，新账号成为新绑定。
 - 绑定账号进入冷却时，冷却期间它不参与选择，因此绑定视为不可用；进入冷却后亲和表中指向该账号的全部绑定会被异步删除（见「冷却与绑定」）。取得 session 之后若账号已进入冷却，则不绑定会话键，本次请求仍由该账号处理。
 - 同一会话键的选择、取 session、绑定串行执行：`Pool.pickSession` 在开启亲和且键非空时持有该键的会话门（`keyGate`，`affinity_gate.go`）。后到的同键请求排队，先到者完成绑定后，后到者命中其绑定，因此同键请求使用同一账号。门在绑定之后、响应之前释放，不持有到流式响应结束；亲和关闭或键为空时不加门，不同键互不阻塞。
-- 等待门的上界：门的持有时间受请求 ctx 约束（客户端断开即取消），服务端没有单独的总超时。持门期间的主要耗时是取 session：有缓存 session 时很快；需要向 GitHub 换取时，单次 `getSession` 的 OAuth 请求超时为 30 秒（`session.go`）。选中的账号 session 失败后会换用下一个账号（按状态码规则计入，401/402/403 一次即冷却，其余计入的错误连续第 3 次冷却），因此最坏情况约为「按账号依次故障切换的超时之和」，即约 账号数 × 30 秒；此外 `getSession` 还在账号级 `sessionMu` 上排队，同账号其他会话键的取 session 也会占用它，这部分同样受 ctx 约束、会额外累加。
+- 等待门的上界：门的持有时间受请求 ctx 约束（客户端断开即取消），服务端没有单独的总超时。持门期间的主要耗时是取 session：有缓存 session 时很快；需要向 GitHub 换取时，单次 `getSession` 的 OAuth 请求超时为 30 秒（`session.go`）。选中的账号 session 失败后会换用下一个账号（按状态码规则计入，401/402/403 一次即冷却，其余计入的错误连续第 3 次冷却），因此最坏情况约为「按账号依次故障切换的超时之和」。已知套餐的候选账号若需补查模型列表，单次还受 30 秒的元数据请求超时约束。此外 `getSession` 还在账号级 `sessionMu` 上排队，同账号其他会话键的取 session 也会占用它，这部分同样受 ctx 约束、会额外累加。
 - 代价与取舍：同键后到请求在门外排队，会承受先到者取 session 的耗时，包括先到者的失败超时。若先到者全部失败，它不会绑定，后到者随后自行重新选择并取 session（冷却中的账号不参与）。若没有门，后到请求在先到者绑定前会直接经 SWRR 选出其他账号，同一会话的请求可能分散到不同账号。这里选择以等待换取同键同账号，是有意的取舍。
 - 等待门期间客户端取消的请求：不进入选择，不计入任何账号的请求数，也不推进 SWRR 轮询，不冷却、不写响应。日志层仍会记录「客户端请求处理完成」，其 `status` 为未写入响应时的默认值 200。
 
