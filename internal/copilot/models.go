@@ -23,12 +23,21 @@ type model struct {
 	Endpoints    []string        `json:"supported_endpoints"`
 	Billing      json.RawMessage `json:"billing"`
 	Capabilities struct {
-		Type string `json:"type"`
+		Type     string          `json:"type"`
+		Supports json.RawMessage `json:"supports"`
 	} `json:"capabilities"`
 	Policy *struct {
 		State string `json:"state"`
 		Terms string `json:"terms"`
 	} `json:"policy"`
+}
+
+// 单独解析能力字段，避免非标准的 reasoning_effort 让整个模型条目失效。
+func (m model) supportsNoReasoning() bool {
+	var supports struct {
+		Effort []string `json:"reasoning_effort"`
+	}
+	return json.Unmarshal(m.Capabilities.Supports, &supports) == nil && slices.Contains(supports.Effort, "none")
 }
 
 // modelPlans 是 /models 的 billing.restricted_to。只有已知套餐与非空名单冲突时才排除模型。
@@ -62,8 +71,9 @@ type modelList struct {
 	// 它们不进可见列表，只在 Endpoints 里留有路径记录，账号并不能用，modelAvailability 据此不算它们 listed。旧缓存没有该字段，视为空。
 	Disabled map[string]bool `json:"disabled"`
 	// 所有 chat 模型的套餐限制，包含只有路径记录的隐藏模型。新缓存即使没有限制也写入空对象。
-	RestrictedTo map[string]modelPlans `json:"restricted_to"`
-	At           time.Time             `json:"at"`
+	RestrictedTo  map[string]modelPlans `json:"restricted_to"`
+	ReasoningNone map[string]bool       `json:"reasoning_none"`
+	At            time.Time             `json:"at"`
 }
 
 type refusedModel struct {
@@ -119,13 +129,16 @@ func (s *Service) getModelsFor(ctx context.Context, current session, id string) 
 		return modelList{}, err
 	}
 	list := modelList{Data: []json.RawMessage{}, Endpoints: map[string][]string{}, Waiting: map[string]bool{},
-		Disabled: map[string]bool{}, RestrictedTo: map[string]modelPlans{}, At: time.Now()}
+		Disabled: map[string]bool{}, RestrictedTo: map[string]modelPlans{}, ReasoningNone: map[string]bool{}, At: time.Now()}
 	for _, raw := range wire.Data {
 		var m model
 		if json.Unmarshal(raw, &m) != nil || m.ID == "" || m.Capabilities.Type != "chat" {
 			continue
 		}
 		m.recordPlanRestriction(list.RestrictedTo)
+		if m.supportsNoReasoning() {
+			list.ReasoningNone[m.ID] = true
+		}
 		if len(m.Endpoints) == 0 {
 			list.Endpoints[m.ID] = []string{"/chat/completions"}
 		} else {
@@ -183,6 +196,10 @@ func (s *Service) forgetModels(still func() bool) error {
 // （Data 中的模型，加上 Endpoints 中未被策略禁用（Disabled）的隐藏 chat 模型）。调用方须持有 modelsMu。
 // forgetModels 清空列表时自行把快照置回 nil；acceptTerms 只改 Waiting 与 At，不影响 id 集合，不需要更新快照。
 func (s *Service) storeModels(list modelList) {
+	restoreEfforts := list.ReasoningNone == nil
+	if restoreEfforts {
+		list.ReasoningNone = make(map[string]bool)
+	}
 	legacy := list.RestrictedTo == nil
 	if legacy {
 		list.RestrictedTo = make(map[string]modelPlans)
@@ -192,6 +209,9 @@ func (s *Service) storeModels(list modelList) {
 	for _, raw := range list.Data {
 		var m model
 		if json.Unmarshal(raw, &m) == nil && m.ID != "" {
+			if restoreEfforts && m.supportsNoReasoning() {
+				list.ReasoningNone[m.ID] = true
+			}
 			if legacy {
 				m.recordPlanRestriction(list.RestrictedTo)
 			}

@@ -25,6 +25,7 @@ package copilot
 //     本项目的函数不检查模型，三种工具形状（function.parameters、parameters、input_schema）直接在 tools 里测。
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -376,7 +377,7 @@ func TestGeminiToolTypesDropsFalsePropertiesFromRequired(t *testing.T) {
 
 // TestGeminiToolTypesRefExpansionBudgetBoundsWork $defs 里 allOf 的分支互相引用（环）时，推断类型会按分支数的深度次方展开 $ref；
 // refExpansionBudget 限制每个节点展开的 $ref 次数，用尽后该节点保持原样（与上游 gjson 版本相比是新增的保护）。
-// 12 个定义两两互相引用：单步 Types 与管线都应在合理时间内（< 1s）完成，结果是确定的：说不出类型的 $ref 与 allOf 节点保持原样，
+// 12 个定义两两互相引用：单步 Types 与管线都应在合理时间内（< 1s）完成，结果是确定的：单步保留原始环，完整管线移除每对定义的反向引用，
 // 一个指向 {"type":"integer"} 的 $ref 照常补 type。
 func TestGeminiToolTypesRefExpansionBudgetBoundsWork(t *testing.T) {
 	const n = 12
@@ -408,6 +409,14 @@ func TestGeminiToolTypesRefExpansionBudgetBoundsWork(t *testing.T) {
 			case outs := <-done:
 				if elapsed := time.Since(start); elapsed > time.Second {
 					t.Errorf("耗时 %v，应远小于 1s：$ref 的展开没有预算", elapsed)
+				}
+				if tr.name == "pipeline" {
+					// D0 到 D11 顺序展开，每对定义留正向引用，另有 loop 和 ok 两个引用。
+					if !bytes.Equal(outs[0], outs[1]) || bytes.Count(outs[0], []byte(`"$ref"`)) != n*(n-1)/2+2 ||
+						!bytes.Contains(outs[0], []byte(`"ok":{"type":"integer","$ref":"#/$defs/Leaf"}`)) {
+						t.Errorf("循环解除结果不稳定或叶子节点没有补类型: %.400s", outs[0])
+					}
+					return
 				}
 				for _, out := range outs {
 					if string(out) != wantBody {

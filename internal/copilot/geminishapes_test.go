@@ -18,7 +18,7 @@ package copilot
 // 与上游测试的差异（本项目没有翻译层，也不改写 JSON 的键序）：
 //   - 上游用例经 gateway 翻译后用子串比较（键按字母序）；这里解析成 JSON 后按语义比较，不依赖键序；
 //   - 上游用例跑整条管线并用 fake 上游按规则拒绝；这里直接断言管线的输出 schema 的结构，并把 fake 的拒绝规则改写成结构检查；
-//   - 管线是 geminiToolTypes(geminiToolShapes(geminiToolsFit(body)))，见 geminiPipeline。
+//   - 管线是 geminiFitSchemas(body)，见 geminiPipeline。
 
 import (
 	"bytes"
@@ -30,9 +30,9 @@ import (
 	"testing"
 )
 
-// geminiPipeline 是 Service 对 Gemini /chat/completions 请求体做的完整适配（顺序见 service.go）。
+// geminiPipeline 是 Service 对 Gemini /chat/completions 声明的 schema 适配（顺序见 service.go）。
 func geminiPipeline(body []byte) []byte {
-	return geminiToolTypes(geminiToolShapes(geminiToolsFit(body)))
+	return geminiFitSchemas(body)
 }
 
 // geminiTransforms 是遵守同一组「共同约定」的函数：两个单步函数与整条管线。
@@ -749,10 +749,11 @@ func TestGeminiToolShapesJoinEnumsWithArrayTypes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := geminiOneToolBody(`{"type":"object","properties":{"u":{"anyOf":[` +
 				branch(tc.firstType, `"a"`) + `,` + branch(tc.secondType, tc.secondEnum) + `]}}}`)
-			for _, fn := range []func([]byte) []byte{geminiToolShapes, geminiPipeline} {
-				out := runGeminiTransform(t, fn, body)
-				assertToolSchema(t, out, `{"type":"object","properties":{"u":{"type":"object","properties":{"k":`+tc.want+`}}}}`)
-			}
+			want := `{"type":"object","properties":{"u":{"type":"object","properties":{"k":` + tc.want + `}}}}`
+			assertToolSchema(t, runGeminiTransform(t, geminiToolShapes, body), want)
+			// Types 在合并之后再将可空类型列表改成 Vertex 的单类型。
+			want = strings.ReplaceAll(want, `"type":["string","null"]`, `"type":"string","nullable":true`)
+			assertToolSchema(t, runGeminiTransform(t, geminiPipeline, body), want)
 		})
 	}
 }

@@ -106,10 +106,10 @@ func (b upstreamBody) Read(p []byte) (int, error) {
 }
 
 // streamResponse 把上游回复透传给客户端，SSE 回复每读到一段就 flush。
-// tidyItemIDs 为 true 时（仅 /responses），SSE 流经 itemIDTidy 统一输出项 id；非 SSE 回复除下面的还原外逐字节透传。
+// /responses 的 SSE 统一输出项 id，Chat 的成功 SSE 补齐缺失的 chunk object。
 // restore 非空时（仅 Grok 的 /responses 且请求有改名或自定义调用，见 grokreply.go）且上游状态是 2xx，回复里模型的调用先被还原：
 // SSE 流在 itemIDTidy 之前经 restore 改写；JSON 回复读完整后改写，Content-Length 随之更新。错误状态的回复不改写。
-func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, res *http.Response, tidyItemIDs bool, restore *grokRestorer, geminiFree geminiFreeTools) {
+func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, res *http.Response, path string, restore *grokRestorer, geminiFree geminiFreeTools) {
 	if res.StatusCode/100 != 2 {
 		restore, geminiFree = nil, nil
 	}
@@ -124,9 +124,11 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 		w.Header().Set("X-Accel-Buffering", "no")
 	}
 	adaptGeminiStream := stream && len(geminiFree) != 0
-	if adaptGeminiStream {
+	chatStream := stream && path == "/chat/completions" && res.StatusCode/100 == 2
+	if chatStream {
 		w.Header().Del("Content-Length")
-	} else {
+	}
+	if !adaptGeminiStream {
 		defer res.Body.Close()
 	}
 	body := upstreamBody{body: res.Body, w: w, success: res.StatusCode < http.StatusBadRequest}
@@ -147,7 +149,7 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 	controller := http.NewResponseController(w)
 	_ = controller.Flush()
 	var tidy *itemIDTidy
-	if tidyItemIDs {
+	if path == "/responses" {
 		tidy = &itemIDTidy{}
 	}
 	// send 写出一段字节并 flush；返回 false 表示客户端已不可写。
@@ -163,6 +165,19 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 			return false
 		}
 		return controller.Flush() == nil
+	}
+	if chatStream {
+		// 在工具参数还原后统一补齐，透传末尾未完成的行。
+		var chunks chatChunkStream
+		write := send
+		send = func(b []byte) bool {
+			if !write(chunks.write(b)) {
+				chunks.tail = nil
+				return false
+			}
+			return true
+		}
+		defer func() { write(chunks.tail) }()
 	}
 	if adaptGeminiStream {
 		streamGeminiFree(ctx, cancel, w, res.Body, geminiFree, send)

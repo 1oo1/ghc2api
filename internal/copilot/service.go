@@ -60,8 +60,10 @@ type Service struct {
 	// refusalSeq 在锁内递增，删除记录后也不重置，避免不同拒绝的版本相同。
 	refusalSeq uint64
 
-	imageCapsMu sync.Mutex
-	imageCaps   map[string]int
+	imageCapsMu     sync.Mutex
+	imageCaps       map[string]int
+	samplingMu      sync.Mutex
+	samplingRefused map[samplingKey]samplingFields
 
 	// onResponseHeaders 是可选钩子：生成请求拿到上游响应后（400 分支与流式透传之前）以响应头调用，
 	// 由 newPoolAccount 装配为账号的额度头合并（applyQuotaHeaders）；为 nil 时跳过。创建后只读，无需加锁。
@@ -407,12 +409,13 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		body = fitResponsesInput(body) // retryStaleItems 也使用修整后的请求体。
 	}
 	model := *request.Model
-	// Copilot 的 Gemini 对部分工具 schema 整个请求返回 400，转发前依次适配：required 与重名工具（geminitools.go）、
-	// 几种形状的 schema（geminishapes.go）、缺 type 的节点（geminitypes.go，须在形状改写之后：补出的 items 等也要补 type）。
+	body = omitBrokenImages(path, body)
+	// 先从原始 schema 识别自由值，再按顺序适配工具、形状、必填引用环和类型。
 	geminiChat := path == "/chat/completions" && geminiModel(model)
 	var geminiFree geminiFreeTools
 	if geminiChat {
-		body, geminiFree = geminiFreeRequest(body, geminiToolTypes(geminiToolShapes(geminiToolsFit(body))))
+		body, geminiFree = geminiFreeRequest(body)
+		body = geminiFitSchemas(body)
 	}
 	// Copilot 前面的 Grok 对自定义工具、namespace 工具与根联合的参数返回裸的 400/422，转发前改写（见 groktools.go）；
 	// 有改名或自定义调用时，2xx 回复里模型的调用要还原（见 grokreply.go）。其后的重试请求体基于改写后的请求体。
@@ -470,8 +473,8 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
 		defer cancelUpstream()
 	}
-	// send 向上游发送一次生成请求；同一账号、session 与模型的重发只替换请求体。
-	send := func(payload []byte) (*http.Response, error) {
+	// sendOnce 向上游发送一次生成请求；同一账号、session 与模型的重发只替换请求体。
+	sendOnce := func(payload []byte) (*http.Response, error) {
 		req, err := s.apiRequest(upstreamCtx, current, http.MethodPost, path, payload)
 		if err != nil {
 			return nil, err
@@ -491,6 +494,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		}
 		return res, nil
 	}
+	send := s.samplingSender(model, path, list, body, sendOnce)
 	refusedVersion := s.refusalVersion(model)
 	res, err := send(body)
 	if err == nil && path == "/responses" {
@@ -533,7 +537,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 	s.log(r.Context(), apiStatusLogLevel(res.StatusCode), "生成响应开始返回客户端",
 		"status", res.StatusCode, "model", model)
 	// 429 与其他错误的计数、冷却由 Pool 按写给客户端的状态码处理（见 cooldown.go）；这里原样流式透传。
-	streamResponse(upstreamCtx, cancelUpstream, w, res, path == "/responses", restore, geminiFree)
+	streamResponse(upstreamCtx, cancelUpstream, w, res, path, restore, geminiFree)
 }
 
 // modelRefusal 判断上游 400 正文是否为模型不可用的拒绝：

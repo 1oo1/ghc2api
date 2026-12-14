@@ -1,17 +1,18 @@
 package copilot
 
 // 本文件让 Copilot 的 Gemini 模型接受 /chat/completions 请求中的工具 schema。Copilot 的 Gemini 对某些工具 schema 整个请求返回 400
-// "invalid request body"，请求体里的其他内容没有问题。适配分三步，由 handleGeneration 在 /chat/completions 且 geminiModel(model) 时
+// "invalid request body"，请求体里的其他内容没有问题。适配分四步，由 handleGeneration 在 /chat/completions 且 geminiModel(model) 时
 // 依次调用，函数本身不检查模型：
 //  1. geminiToolsFit（本文件）：工具 schema 的 required 列出了其 properties 里没有的字段（MCP 服务的 schema 常见），或两个工具同名；
 //  2. geminiToolShapes（geminishapes.go）：几种形状的 schema（无 properties 的对象、分支同类型的 anyOf、数组上的 enum、根上的联合、
 //     元组数组等）改写成 Gemini 接受的最接近的 schema；
-//  3. geminiToolTypes（geminitypes.go）：缺 type 的 schema 补上 type（Vertex 要求，缺一处整个请求 400）。
+//  3. geminiToolRefLoops（geminirefs.go）：解除无法终止的本地引用环。
+//  4. geminiToolTypes（geminitypes.go）：缺 type 的 schema 补上 type（Vertex 要求，缺一处整个请求 400）。
 //
 // 注意：不把 anyOf 改名为 oneOf——Copilot 的 Gemini 对 oneOf 返回 200 却丢掉分支（模型于是发出字符串），
 // 所以可证明不相交的对象联合由第 2 步折叠成一个对象。
 // 关于非法输入：geminiToolsFit 不校验整个请求体（handleGeneration 解析 model 时已校验），只在 tools 数组本身非法时返回原切片；
-// geminiToolShapes、geminiToolTypes 经 geminiToolsArray 先校验整个请求体，非法时返回原切片。三个函数对非法输入都不 panic。
+// geminiToolShapes、geminiToolTypes 经 geminiToolsArray 先校验整个请求体，非法时返回原切片。这些函数对非法输入都不 panic。
 
 import (
 	"bytes"
@@ -20,12 +21,13 @@ import (
 )
 
 // geminiModel 报告模型 id 是否是 Gemini 模型：取最后一个 "/" 之后的部分（兼容 google/gemini-… 这类带厂商前缀的 id），
-// 转小写后以 gemini 开头。
+// 转小写后以 gemini 开头或有 .gemini- 命名空间。
 func geminiModel(id string) bool {
 	if i := strings.LastIndexByte(id, '/'); i >= 0 {
 		id = id[i+1:]
 	}
-	return strings.HasPrefix(strings.ToLower(id), "gemini")
+	id = strings.ToLower(id)
+	return strings.HasPrefix(id, "gemini") || strings.Contains(id, ".gemini-")
 }
 
 // geminiToolsFit 让请求体顶层 tools 的内容被 Copilot 的 Gemini 接受：
@@ -140,4 +142,12 @@ func pruneRequired(node any) bool {
 		}
 	}
 	return changed
+}
+
+// geminiFitSchemas 先处理结构和循环约束，再为新增的节点补齐类型。
+func geminiFitSchemas(body []byte) []byte {
+	body = geminiToolsFit(body)
+	body = geminiToolShapes(body)
+	body = geminiToolRefLoops(body)
+	return geminiToolTypes(body)
 }

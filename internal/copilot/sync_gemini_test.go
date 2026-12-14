@@ -184,17 +184,17 @@ func TestUpstreamSyncGeminiFreeObjectSSE(t *testing.T) {
 					assertSameJSON(t, []byte(syncJSONString(raw)), syncJSONString(expected))
 					got = strings.Replace(got, raw, expected, 1)
 				}
-				assertSameJSON(t, []byte(got), want)
+				assertSameJSON(t, []byte(got), `{"object":"chat.completion.chunk",`+want[1:])
 			}
 		})
 	}
 }
 
 func TestUpstreamSyncGeminiSSEFallback(t *testing.T) {
-	prefix := syncSSEEvent("\n", `{"choices":[{"index":0,"delta":{"content":"开头"}}]}`)
-	pending := syncSSEEvent("\n", `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"run","arguments":"{\"[]\":\"{}\"}"}}]}}]}`)
-	finish := syncSSEEvent("\n", `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`) + syncSSEEvent("\n", "[DONE]")
-	bigCall := syncSSEEvent("\n", fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":%q}}]}}]}`, strings.Repeat(" ", 256<<10)))
+	prefix := syncSSEEvent("\n", `{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"开头"}}]}`)
+	pending := syncSSEEvent("\n", `{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"run","arguments":"{\"[]\":\"{}\"}"}}]}}]}`)
+	finish := syncSSEEvent("\n", `{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`) + syncSSEEvent("\n", "[DONE]")
+	bigCall := syncSSEEvent("\n", fmt.Sprintf(`{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":%q}}]}}]}`, strings.Repeat(" ", 256<<10)))
 	for _, tc := range []struct{ name, tail string }{
 		{"缺少终结", ""},
 		{"断流保留尾部", "data: 未成帧尾部"},
@@ -257,10 +257,10 @@ func TestUpstreamSyncGeminiSSEFallback(t *testing.T) {
 
 func TestUpstreamSyncGeminiSSEReview(t *testing.T) {
 	call := func(index int, fields string) string {
-		return syncSSEEvent("\n", fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"function":{"name":"run"%s}}]}}]}`, index, fields))
+		return syncSSEEvent("\n", fmt.Sprintf(`{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"function":{"name":"run"%s}}]}}]}`, index, fields))
 	}
 	finish := func(reason string) string {
-		return syncSSEEvent("\n", fmt.Sprintf(`{"choices":[{"index":0,"delta":{},"finish_reason":%q}]}`, reason)) + syncSSEEvent("\n", "[DONE]")
+		return syncSSEEvent("\n", fmt.Sprintf(`{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":%q}]}`, reason)) + syncSSEEvent("\n", "[DONE]")
 	}
 	const args = `,"arguments":"{\"[]\":\"{}\"}"`
 	assertPassthrough := func(t *testing.T, wire string) {

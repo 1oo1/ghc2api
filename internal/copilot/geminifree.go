@@ -3,15 +3,18 @@ package copilot
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
-type geminiFreeStep struct {
-	property string
-	items    bool
+// 按原始 schema 保存需要转换的路径。扫描工具实参时按输入顺序一次写出，
+// 不为数组的每个值记录编辑。叶子只区分自由对象和无约束的 JSON 值。
+type geminiFreePath struct {
+	properties map[string]*geminiFreePath
+	items      *geminiFreePath
+	anyValue   bool
 }
 
-type geminiFreePath []geminiFreeStep
-type geminiFreeTools map[string][]geminiFreePath
+type geminiFreeTools map[string]*geminiFreePath
 
 func geminiString(n *jsonNode) string {
 	if n != nil && n.kind == '"' {
@@ -21,30 +24,46 @@ func geminiString(n *jsonNode) string {
 }
 
 // geminiFreePaths 只沿可确定的原始声明查找，避免 Shapes 展平联合或元组后误判。
-func geminiFreePaths(n *jsonNode, path geminiFreePath, paths *[]geminiFreePath) {
-	if !n.isObject() || len(path) > 32 || geminiDuplicateKeys(n) {
-		return
+func geminiFreePaths(n *jsonNode, depth int, visit func(*jsonNode, bool)) *geminiFreePath {
+	if !n.isObject() || depth > 32 || geminiDuplicateKeys(n) {
+		return nil
 	}
-	for _, key := range []string{"$ref", "$dynamicRef", "$recursiveRef", "anyOf", "oneOf", "allOf", "not", "if", "then", "else", "prefixItems", "enum", "const", "nullable", "dependentSchemas", "dependencies", "patternProperties", "contains"} {
+	for _, key := range []string{"$ref", "$dynamicRef", "$recursiveRef", "anyOf", "oneOf", "allOf", "not", "if", "then", "else", "prefixItems", "enum", "const", "dependentSchemas", "dependencies", "patternProperties", "contains"} {
 		if n.get(key) != nil {
-			return
+			return nil
 		}
 	}
-	typeNode := n.get("type")
-	typ := geminiString(typeNode)
+	types := n.get("type")
+	typ := geminiString(types)
+	if types.isArray() {
+		typ, _ = geminiTypeChoice(n, types)
+	}
+	anyValue := geminiFreeValue(n)
+	if depth != 0 && (anyValue || typ == "object" && geminiFreeObject(n)) {
+		visit(n, anyValue)
+		return &geminiFreePath{anyValue: anyValue}
+	}
 	props, items := n.get("properties"), n.get("items")
-	if len(path) != 0 && typ == "object" && geminiFreeObject(n) {
-		*paths = append(*paths, append(geminiFreePath(nil), path...))
-		return
-	}
-	if props.isObject() && !geminiDuplicateKeys(props) && items == nil && (typeNode == nil || typ == "object") {
-		for i, key := range props.keys {
-			geminiFreePaths(props.kids[i], append(path, geminiFreeStep{property: key.name}), paths)
+	if props.isObject() && !geminiDuplicateKeys(props) && items == nil && (types == nil || typ == "object") {
+		var children map[string]*geminiFreePath
+		for i, k := range props.keys {
+			if child := geminiFreePaths(props.kids[i], depth+1, visit); child != nil {
+				if children == nil {
+					children = make(map[string]*geminiFreePath)
+				}
+				children[k.name] = child
+			}
+		}
+		if len(children) > 0 {
+			return &geminiFreePath{properties: children}
 		}
 	}
-	if items.isObject() && props == nil && (typeNode == nil || typ == "array") {
-		geminiFreePaths(items, append(path, geminiFreeStep{items: true}), paths)
+	if items.isObject() && props == nil && (types == nil || typ == "array") {
+		if child := geminiFreePaths(items, depth+1, visit); child != nil {
+			return &geminiFreePath{items: child}
+		}
 	}
+	return nil
 }
 
 func geminiDuplicateKeys(n *jsonNode) bool {
@@ -59,6 +78,18 @@ func geminiDuplicateKeys(n *jsonNode) bool {
 		seen[key.name] = true
 	}
 	return false
+}
+
+// 空 schema 与只有注解的 schema 不限制值的类型。default 等会参与类型推断，不能当作注解。
+func geminiFreeValue(n *jsonNode) bool {
+	for _, k := range n.keys {
+		switch k.name {
+		case "$schema", "title", "description", "$comment", "examples", "deprecated", "readOnly", "writeOnly":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func geminiFreeObject(n *jsonNode) bool {
@@ -84,60 +115,33 @@ func geminiFreeObject(n *jsonNode) bool {
 	return true
 }
 
-func geminiFreeRequest(original, fitted []byte) ([]byte, geminiFreeTools) {
-	_, source := geminiToolsArray(original)
-	if source == nil {
-		return fitted, nil
+// geminiFreeRequest 只在原始声明上改写。后续 Fit 保留首个同名工具，Shapes 补出的空节点不参与参数转换。
+func geminiFreeRequest(body []byte) ([]byte, geminiFreeTools) {
+	at, tools := geminiToolsArray(body)
+	if tools == nil {
+		return body, nil
 	}
-	pathsByName := make(geminiFreeTools)
+	active := make(geminiFreeTools)
 	seen := make(map[string]bool)
-	for _, tool := range parseJSONTree(source).kids {
+	var edits []textEdit
+	for _, tool := range parseJSONTree(tools).kids {
 		fn := tool.get("function")
 		if geminiDuplicateKeys(tool) || geminiDuplicateKeys(fn) {
-			return fitted, nil
+			return body, nil
 		}
 		name := geminiString(fn.get("name"))
 		if name == "" || seen[name] {
 			continue
 		}
-		seen[name] = true // 与 Fit 一致，非标准工具也可能占用这个名字。
-		if geminiString(tool.get("type")) == "function" {
-			var paths []geminiFreePath
-			geminiFreePaths(fn.get("parameters"), nil, &paths)
-			if len(paths) != 0 {
-				pathsByName[name] = paths
-			}
-		}
-	}
-	if len(pathsByName) == 0 {
-		return fitted, nil
-	}
-
-	at, tools := geminiToolsArray(fitted)
-	if tools == nil {
-		return fitted, nil
-	}
-	active := make(geminiFreeTools)
-	var edits []textEdit
-	for _, tool := range parseJSONTree(tools).kids {
+		seen[name] = true
 		if geminiString(tool.get("type")) != "function" {
 			continue
 		}
-		fn := tool.get("function")
-		name := geminiString(fn.get("name"))
-		for _, path := range pathsByName[name] {
-			n := fn.get("parameters")
-			for _, step := range path {
-				if step.items {
-					n = n.get("items")
-				} else {
-					n = n.get("properties").get(step.property)
-				}
-			}
-			if !n.isObject() || geminiString(n.get("type")) != "object" {
-				continue
-			}
+		paths := geminiFreePaths(fn.get("parameters"), 0, func(n *jsonNode, anyValue bool) {
 			description := "Provide the object as JSON text."
+			if anyValue {
+				description = "A JSON value, written as JSON text. Include the quotes of a JSON string."
+			}
 			if original := geminiString(n.get("description")); original != "" {
 				description = original + "\n" + description
 			}
@@ -147,22 +151,23 @@ func geminiFreeRequest(original, fitted []byte) ([]byte, geminiFreeTools) {
 			}
 			replacement, _ := marshalLiteral(schema)
 			edits = append(edits, textEdit{at + n.at, at + n.at + len(n.raw), string(replacement)})
-			active[name] = append(active[name], path)
+		})
+		if paths != nil {
+			active[name] = paths
 		}
-		delete(pathsByName, name)
 	}
 	if len(edits) == 0 {
-		return fitted, nil
+		return body, nil
 	}
-	active.editMessages(fitted, "messages", true, &edits)
-	size := len(fitted)
+	active.editMessages(body, "messages", true, &edits)
+	size := len(body)
 	for _, e := range edits {
 		size += len(e.text) - (e.to - e.from)
 	}
 	if size > maxRequestBody {
-		return fitted, nil
+		return body, nil
 	}
-	out, _ := applyEdits(fitted, edits)
+	out, _ := applyEdits(body, edits)
 	return out, active
 }
 
@@ -171,58 +176,88 @@ func geminiQuote(s string) json.RawMessage {
 	return raw
 }
 
-// geminiArgumentEdits 遍历指定参数位置。对象内容保持原文，避免改变数字和未适配字段。
-func geminiArgumentEdits(raw []byte, at int, path geminiFreePath, replay bool, edits *[]textEdit) {
-	if len(path) != 0 {
-		step := path[0]
-		if !step.items {
-			child, offset := geminiMember(raw, step.property)
-			if child != nil {
-				geminiArgumentEdits(child, at+offset, path[1:], replay, edits)
+// geminiArguments 按原文位置复制不变的片段。即使有数百万个数组元素，额外空间也只随输出大小增长。
+func geminiArguments(args string, paths *geminiFreePath, replay bool) (string, bool) {
+	if paths == nil {
+		return args, false
+	}
+	raw := []byte(args)
+	if firstByte(raw) != '{' || !json.Valid(raw) {
+		return args, false
+	}
+	var out strings.Builder
+	last := 0
+	var walk func([]byte, int, *geminiFreePath)
+	walk = func(value []byte, at int, path *geminiFreePath) {
+		switch {
+		case path.properties != nil:
+			// 只记录声明中需要转换的键，重复键不改写。
+			seen := make(map[string]int)
+			eachJSONMember(value, func(key, _ []byte, _ int) {
+				if name := decodeKey(key); path.properties[name] != nil {
+					seen[name]++
+				}
+			})
+			eachJSONMember(value, func(key, child []byte, offset int) {
+				name := decodeKey(key)
+				if seen[name] == 1 {
+					walk(child, at+offset, path.properties[name])
+				}
+			})
+			return
+		case path.items != nil:
+			for i := arrayBody(value); i >= 0; {
+				i = skipJSONSpace(value, i)
+				if i >= len(value) || value[i] == ']' {
+					break
+				}
+				end := valueEnd(value, i)
+				walk(value[i:end], at+i, path.items)
+				i = skipJSONSpace(value, end)
+				if i >= len(value) || value[i] == ']' {
+					break
+				}
+				i++
 			}
 			return
 		}
-		for i := arrayBody(raw); i >= 0; {
-			i = skipJSONSpace(raw, i)
-			if i >= len(raw) || raw[i] == ']' {
-				break
+		value = bytes.TrimRight(value, " \t\r\n")
+		if replay {
+			if !path.anyValue && value[0] != '{' {
+				return
 			}
-			end := valueEnd(raw, i)
-			geminiArgumentEdits(raw[i:end], at+i, path[1:], replay, edits)
-			i = skipJSONSpace(raw, end)
-			if raw[i] == ']' {
-				break
+			out.WriteString(args[last:at])
+			switch value[0] {
+			case '{', '[', '"':
+				out.Write(geminiQuote(string(value)))
+			default:
+				// JSON 数字、布尔值和 null 不含需要转义的字节。
+				out.WriteByte('"')
+				out.Write(value)
+				out.WriteByte('"')
 			}
-			i++
+		} else {
+			if value[0] != '"' {
+				return
+			}
+			literal := value[1 : len(value)-1]
+			if bytes.IndexByte(literal, '\\') >= 0 {
+				literal = []byte(decodeKey(value))
+			}
+			if (!path.anyValue && firstByte(literal) != '{') || !json.Valid(literal) {
+				return
+			}
+			out.WriteString(args[last:at])
+			out.Write(literal)
 		}
-		return
+		last = at + len(value)
 	}
-	if replay && firstByte(raw) == '{' {
-		*edits = append(*edits, textEdit{at, at + len(raw), string(geminiQuote(string(raw)))})
-	}
-	if !replay && firstByte(raw) == '"' {
-		literal := raw[:jsonStringEnd(raw, 0)+1]
-		object := []byte(decodeKey(literal))
-		if firstByte(object) == '{' && json.Valid(object) {
-			*edits = append(*edits, textEdit{at, at + len(literal), string(object)})
-		}
-	}
-}
-
-func geminiArguments(args string, paths []geminiFreePath, replay bool) (string, bool) {
-	raw := []byte(args)
-	if len(paths) == 0 || firstByte(raw) != '{' || !json.Valid(raw) {
+	walk(raw, 0, paths)
+	if last == 0 {
 		return args, false
 	}
-	var edits []textEdit
-	for _, path := range paths {
-		geminiArgumentEdits(raw, 0, path, replay, &edits)
-	}
-	if len(edits) == 0 {
-		return args, false
-	}
-	out, _ := applyEdits(raw, edits)
-	return string(out), true
+	out.WriteString(args[last:])
+	return out.String(), true
 }
 
 func (tools geminiFreeTools) restoreJSON(body []byte) ([]byte, bool) {

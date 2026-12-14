@@ -32,7 +32,7 @@ import (
 	"strings"
 )
 
-// geminiToolTypes 先去掉工具 schema 中的布尔 schema 与 x- 关键字，再给缺 type 的节点补 type，见本文件头注释。
+// geminiToolTypes 先去掉布尔 schema 与 x- 关键字，归一化类型列表，再给缺 type 的节点补 type。
 func geminiToolTypes(body []byte) []byte {
 	at, tools := geminiToolsArray(body)
 	if tools == nil {
@@ -260,8 +260,79 @@ var typeWalkOne = map[string]bool{
 func typeToolSchemas(tools []byte) ([]byte, bool) {
 	root := parseJSONTree(tools)
 	var edits []textEdit
+	forEachToolSchema(root, func(schema *jsonNode) {
+		walkGeminiSchemas(schema, func(s *jsonNode) {
+			if types := s.get("type"); types.isArray() {
+				if text := geminiSingleType(s, types); text != "" {
+					edits = append(edits, textEdit{types.at, types.at + len(types.raw), text})
+				}
+			}
+		})
+	})
+	// 推断其他节点类型时，$ref 指向的也应是归一化后的类型。
+	tools, listsChanged := applyEdits(tools, edits)
+	if listsChanged {
+		root = parseJSONTree(tools)
+		edits = nil
+	}
 	forEachToolSchema(root, func(schema *jsonNode) { collectUntyped(schema, schema, true, &edits) })
-	return applyEdits(tools, edits)
+	out, typed := applyEdits(tools, edits)
+	return out, listsChanged || typed
+}
+
+// walkGeminiSchemas 只访问 schema 节点，包括条件、定义和联合。跳过 examples、default 等数据。
+func walkGeminiSchemas(s *jsonNode, visit func(*jsonNode)) {
+	if !s.isObject() {
+		return
+	}
+	visit(s)
+	for i, k := range s.keys {
+		child := s.kids[i]
+		switch {
+		case schemaMaps[k.name] && child.isObject(), (schemaList[k.name] || k.name == "items") && child.isArray():
+			for _, sub := range child.kids {
+				walkGeminiSchemas(sub, visit)
+			}
+		case typeWalkOne[k.name] || k.name == "not" || k.name == "if" || k.name == "additionalItems":
+			walkGeminiSchemas(child, visit)
+		}
+	}
+}
+
+// Vertex 一个节点只收一种类型。优先保留与关键字匹配的类型，再取首个非 null 类型。
+func geminiTypeChoice(s, types *jsonNode) (string, bool) {
+	want, selected := keywordType(s), ""
+	nullable := false
+	for _, t := range types.kids {
+		name := geminiString(t)
+		switch {
+		case name == "":
+			return "", false
+		case name == "null":
+			nullable = true
+		case selected == "" || name == want:
+			selected = name
+		}
+	}
+	return selected, nullable
+}
+
+func geminiSingleType(s, types *jsonNode) string {
+	selected, nullable := geminiTypeChoice(s, types)
+	if selected == "" {
+		return ""
+	}
+	text := string(geminiQuote(selected))
+	if nullable && s.get("nullable") == nil {
+		text += `,"nullable":true`
+	}
+	if selected == "object" && bareObject(s) {
+		text += `,"properties":{}`
+	}
+	if selected == "array" && s.get("items") == nil {
+		text += `,"items":{"type":"string"}`
+	}
+	return text
 }
 
 // collectUntyped 为 node 及其之下每个缺 type 的 schema 加一个编辑：在它的左花括号之后写入说得出的类型。root 是工具 schema 的根，
@@ -512,6 +583,10 @@ func refTarget(root *jsonNode, ref string) *jsonNode {
 	if ref != "#" && !strings.HasPrefix(ref, "#/") {
 		return nil
 	}
+	return root.pointer(localRefTokens(ref))
+}
+
+func localRefTokens(ref string) []string {
 	tokens := strings.Split(ref, "/")[1:]
 	for i, tok := range tokens {
 		tok = strings.ReplaceAll(strings.ReplaceAll(tok, "~1", "/"), "~0", "~")
@@ -520,5 +595,5 @@ func refTarget(root *jsonNode, ref string) *jsonNode {
 		}
 		tokens[i] = tok
 	}
-	return root.pointer(tokens)
+	return tokens
 }

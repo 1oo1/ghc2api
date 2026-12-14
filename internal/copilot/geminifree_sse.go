@@ -27,7 +27,7 @@ type geminiFragment struct {
 
 type geminiStreamCall struct {
 	name      string
-	paths     []geminiFreePath
+	paths     *geminiFreePath
 	args      []byte
 	fragments []geminiFragment
 }
@@ -167,7 +167,7 @@ func (s *geminiFreeStream) fragment(choice int64, node *jsonNode) bool {
 			}
 			delete(s.calls, key)
 		}
-		if len(paths) != 0 {
+		if paths != nil {
 			if call == nil || call.name != name {
 				if len(s.calls) >= geminiMaxCalls {
 					return false
