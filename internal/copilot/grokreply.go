@@ -1,10 +1,10 @@
 package copilot
 
-// 本文件把 Copilot 的 Grok 对 /responses 的 2xx 回复里模型的调用还原成客户端（如 Codex）声明工具时的样子，
-// 与 groktools.go 的请求改写相对：请求里自定义工具被当 function 发、namespace 被摊平，模型调用它们时回复里是
-// type function_call、flat 名、arguments 的形式。移植自 magpie 的 internal/gateway/responses.go（callTo、itemPrefix、流式事件发出）、
-// custom_tool.go（customInput、customStream）与 grok_namespace.go（nsTidy 逐事件改写）。
-// 只在请求的调用表 calls 非空时进行（见 handleGeneration、streamResponse），每个请求一个 grokRestorer，调用表不跨请求共享。
+// 本文件把 /responses 的 2xx 回复里模型的调用还原成客户端声明工具时的样子。
+// Grok 的请求改写会摊平 namespace 并把自定义工具当作 function 发送；其他模型也可能直接返回这样的 function_call。
+// 移植自 magpie 的 internal/gateway/responses.go（callTo、itemPrefix、customInput）、
+// custom_tool.go（customStream）与 grok_namespace.go（nsTidy 逐事件改写）。
+// 只在请求的调用表 calls 非空时进行（见 handleGeneration、streamResponse），调用表不跨请求共享。
 
 import (
 	"bytes"
@@ -15,17 +15,22 @@ import (
 )
 
 // customInput 是模型对当 function 发的自定义工具的调用里的自由文本：arguments 是 {"input": 字符串} 时取 input；
-// 否则 arguments 本身是 JSON 字符串时取其值；否则原文。
+// 也接受单独的 JSON 字符串、只有一个字符串参数的对象（如 Pi 的 {"code":"…"}）。其他形状保留原文。
 func customInput(args string) string {
-	var a struct {
-		Input *string `json:"input"`
-	}
-	if json.Unmarshal([]byte(args), &a) == nil && a.Input != nil {
-		return *a.Input
-	}
-	var str string
-	if json.Unmarshal([]byte(args), &str) == nil {
+	raw := []byte(args)
+	if str, ok := stringValue(raw); ok {
 		return str
+	}
+	fields := objectFields(raw)
+	if str, ok := stringValue(fields["input"]); ok {
+		return str
+	}
+	if len(fields) == 1 {
+		for _, v := range fields {
+			if str, ok := stringValue(v); ok {
+				return str
+			}
+		}
 	}
 	return args
 }
@@ -173,76 +178,96 @@ func customItemID(id string) string {
 	return id
 }
 
-// grokRestorer 还原一个请求的 Grok 回复里模型对 calls 中工具的调用。SSE 与 JSON 回复都支持：
+// responseToolRestorer 还原一个请求的回复里模型对 calls 中工具的调用。SSE 与 JSON 回复都支持：
 //   - type 为 function_call 且 name 在 calls 中的项（output_item.added/done 的 item、response.* 事件的 response.output[]、
 //     JSON 回复的 output[]）：自定义调用变 custom_tool_call（name 为原名，arguments 换成 input，id 的 fc_ 换成 ctc_，有 namespace 时带上）；
 //     namespace 里的 function 还原名字与 namespace，并补上空的 encrypted_function_args（Codex 把没有这个列表的 namespace 调用当作已加密）；
-//   - 流式事件按 output_index 关联到 added 里被识别的调用：自定义调用的 function_call_arguments.delta 变 custom_tool_call_input.delta
+//   - 流式事件按 output_index（缺失时按项 id）关联到 added 里被识别的调用：自定义调用的 function_call_arguments.delta 变 custom_tool_call_input.delta
 //     （逐段解码，解码为空的整条丢弃），done 变 custom_tool_call_input.done；namespace 调用的 delta 不动，done 带 name 时还原名字；
 //   - 其余事件、非 JSON 数据、错误回复逐字节透传；改写的事件重编码方式同 itemids.go（不转义 HTML、数字原文保留）。
 //
-// 它在 itemIDTidy 之前处理事件，因此 id 统一看到的是改写后的事件。SSE 只输出完整事件，不完整的尾部在上游结束时原样写出（flush）。
-type grokRestorer struct {
-	calls grokCalls
-	open  map[int64]*grokOpenCall // output_index → added 里被识别的调用
-	buf   []byte                  // SSE 中还不完整的尾部
+// 流式回复与 itemIDTidy 共用事件缓冲，先还原工具再统一 id。
+type responseToolRestorer struct {
+	calls   grokCalls
+	byIndex map[int64]*openToolCall
+	byID    map[string]*openToolCall
 }
 
-// grokOpenCall 是流式回复中一个进行中的被识别的调用。
-type grokOpenCall struct {
+type openToolCall struct {
 	call   grokCall
 	stream customStream // 自定义调用的 arguments 逐段解码
+	index  int64        // -1 表示 added 未给出索引
+	id     string       // 上游原始 id，早于 fc_ → ctc_ 改写
 }
 
-func newGrokRestorer(calls grokCalls) *grokRestorer {
-	return &grokRestorer{calls: calls, open: map[int64]*grokOpenCall{}}
+func newResponseToolRestorer(calls grokCalls) *responseToolRestorer {
+	return &responseToolRestorer{calls: calls, byIndex: make(map[int64]*openToolCall), byID: make(map[string]*openToolCall)}
 }
 
-// write 追加上游的 SSE 字节，返回其中已完整的事件（可能经过改写）；不完整的部分留待后续。
-func (r *grokRestorer) write(b []byte) []byte {
-	r.buf = append(r.buf, b...)
-	out, rest := rewriteEvents(r.buf, r.event)
-	r.buf = append(r.buf[:0], r.buf[rest:]...)
-	return out
+// Copilot 有时逐事件更换 id，优先使用索引。某一端缺索引时才按原始 id 关联。
+func (r *responseToolRestorer) lookup(index int64, id string) *openToolCall {
+	if open := r.byIndex[index]; open != nil {
+		return open
+	}
+	if open := r.byID[id]; open != nil && (index < 0 || open.index < 0) {
+		return open
+	}
+	return nil
 }
 
-// flush 原样返回剩余的不完整字节并清空缓冲。
-func (r *grokRestorer) flush() []byte {
-	rest := r.buf
-	r.buf = nil
-	return rest
+// 新的 added 可复用之前的索引。结束或替换时同时撤销两个键，避免后续增量误用旧调用。
+func (r *responseToolRestorer) track(index int64, id string, call grokCall, add bool) {
+	if old := r.lookup(index, id); old != nil {
+		delete(r.byIndex, old.index)
+		if r.byID[old.id] == old {
+			delete(r.byID, old.id)
+		}
+	}
+	if !add {
+		return
+	}
+	open := &openToolCall{call: call, index: index, id: id}
+	if index >= 0 {
+		r.byIndex[index] = open
+	}
+	if id != "" {
+		if _, conflict := r.byID[id]; conflict {
+			// 两个不同索引共用 id 时，该 id 不能单独用于识别调用。
+			delete(r.byID, id)
+		} else {
+			r.byID[id] = open
+		}
+	}
 }
 
 // event 还原单个完整的 SSE 事件；没有需要改的时原样返回 ev，返回 nil 表示丢弃该事件。
-func (r *grokRestorer) event(ev []byte) []byte {
-	data := eventData(ev)
-	if !bytes.Contains(data, []byte("function_call")) {
+func (r *responseToolRestorer) event(ev []byte) []byte {
+	if !bytes.Contains(ev, []byte("function_call")) && !bytes.Contains(ev, []byte("response.output_item.")) {
 		return ev
 	}
-	fields := objectFields(data)
+	fields := objectFields(eventData(ev))
 	if fields == nil {
 		return ev
 	}
 	typ, _ := stringValue(fields["type"])
 	index, hasIndex := rawInt(fields["output_index"])
+	if !hasIndex {
+		index = -1
+	}
 	changed, newType := false, ""
 	switch typ {
 	case "response.output_item.added", "response.output_item.done":
+		id, _ := stringValue(lastJSONMember(fields["item"], "id").value)
 		item, call, ok := r.restoreItem(fields["item"])
 		if ok {
 			fields["item"], changed = item, true
 		}
-		if typ == "response.output_item.added" && hasIndex {
-			if ok {
-				r.open[index] = &grokOpenCall{call: call}
-			} else {
-				delete(r.open, index)
-			}
-		}
+		r.track(index, id, call, typ == "response.output_item.added" && ok)
 	case "response.function_call_arguments.delta":
-		open := r.open[index]
+		id, _ := stringValue(fields["item_id"])
+		open := r.lookup(index, id)
 		delta, isString := stringValue(fields["delta"])
-		if !hasIndex || open == nil || !open.call.Custom || !isString {
+		if open == nil || !open.call.Custom || !isString {
 			break
 		}
 		text := open.stream.feed(delta)
@@ -252,8 +277,9 @@ func (r *grokRestorer) event(ev []byte) []byte {
 		fields["delta"] = quoteJSON(text)
 		changed, newType = true, "response.custom_tool_call_input.delta"
 	case "response.function_call_arguments.done":
-		open := r.open[index]
-		if !hasIndex || open == nil {
+		id, _ := stringValue(fields["item_id"])
+		open := r.lookup(index, id)
+		if open == nil {
 			break
 		}
 		if open.call.Custom {
@@ -295,7 +321,7 @@ func (r *grokRestorer) event(ev []byte) []byte {
 
 // rawInt 把 raw 解码为整数；不是整数时 ok 为 false。
 func rawInt(raw json.RawMessage) (n int64, ok bool) {
-	ok = len(raw) > 0 && json.Unmarshal(raw, &n) == nil
+	ok = len(raw) > 0 && firstByte(raw) != 'n' && json.Unmarshal(raw, &n) == nil
 	return n, ok
 }
 
@@ -316,9 +342,12 @@ func withEventType(ev []byte, typ string) []byte {
 }
 
 // restoreItem 还原一个输出项：type 为 function_call 且 name 在 calls 中时返回还原后的项与对应的调用；否则 ok 为 false。
-func (r *grokRestorer) restoreItem(raw json.RawMessage) (item json.RawMessage, call grokCall, ok bool) {
+func (r *responseToolRestorer) restoreItem(raw json.RawMessage) (item json.RawMessage, call grokCall, ok bool) {
 	fields := objectFields(raw)
 	if typ, _ := stringValue(fields["type"]); typ != "function_call" {
+		return nil, grokCall{}, false
+	}
+	if ns, _ := stringValue(fields["namespace"]); ns != "" {
 		return nil, grokCall{}, false
 	}
 	name, _ := stringValue(fields["name"])
@@ -353,7 +382,7 @@ func (r *grokRestorer) restoreItem(raw json.RawMessage) (item json.RawMessage, c
 }
 
 // restoreOutput 还原 output 数组 raw 里的每个输出项；raw 不是数组或没有改动时 ok 为 false。
-func (r *grokRestorer) restoreOutput(raw json.RawMessage) (json.RawMessage, bool) {
+func (r *responseToolRestorer) restoreOutput(raw json.RawMessage) (json.RawMessage, bool) {
 	var items []json.RawMessage
 	if len(raw) == 0 || json.Unmarshal(raw, &items) != nil {
 		return nil, false
@@ -372,7 +401,7 @@ func (r *grokRestorer) restoreOutput(raw json.RawMessage) (json.RawMessage, bool
 }
 
 // restoreResponse 还原 response 对象 raw 的 output；没有改动时 ok 为 false。
-func (r *grokRestorer) restoreResponse(raw json.RawMessage) (json.RawMessage, bool) {
+func (r *responseToolRestorer) restoreResponse(raw json.RawMessage) (json.RawMessage, bool) {
 	fields := objectFields(raw)
 	output, ok := r.restoreOutput(fields["output"])
 	if !ok {
@@ -384,7 +413,7 @@ func (r *grokRestorer) restoreResponse(raw json.RawMessage) (json.RawMessage, bo
 }
 
 // restoreJSON 还原非流式 JSON 回复 body：顶层 object 为 response 时还原其 output；没有改动或不是这样的回复时 ok 为 false。
-func (r *grokRestorer) restoreJSON(body []byte) ([]byte, bool) {
+func (r *responseToolRestorer) restoreJSON(body []byte) ([]byte, bool) {
 	fields := objectFields(body)
 	if object, _ := stringValue(fields["object"]); object != "response" {
 		return nil, false

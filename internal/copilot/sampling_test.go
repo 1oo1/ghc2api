@@ -104,6 +104,8 @@ func TestSamplingRefusalScope(t *testing.T) {
 		{400, "temperature", `{"error":{"code":"unsupported_value","param":"temperature","message":"Unsupported value: 'temperature' does not support 1.5 with this model. Only the default (1) value is supported."}}`},
 		{400, "", `{"error":{"message":"'1.5' is not supported for 'temperature' on this model."}}`},
 		{400, "", `{"error":{"message":"Unsupported value: 'temperature' does not support 1.5 with this model."}}`},
+		{400, "", `{"error":{"message":"Unsupported value: 'temperature' does not support 1.5; request payload: {\"text\":\"only the default\"}"}}`},
+		{422, "top_p", `{"error":{"message":"Unsupported parameter: 'top_p'; request body: {\"temperature\":1.5}"}}`},
 		{400, "", `{"error":{"param":"tools","message":"Unsupported parameter: 'temperature'"}}`},
 		{400, "", `{"error":{"code":"model_not_supported","message":"Unsupported parameter: 'temperature'"}}`},
 		{400, "", `{"error":{"message":"Unsupported parameter: 'temperature' is not supported in 'tools[0]'."}}`},

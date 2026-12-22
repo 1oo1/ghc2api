@@ -56,13 +56,12 @@ func imagePartBroken(path, kind string, part []byte) bool {
 	var raw []byte
 	var inline bool
 	switch {
-	case path == "/chat/completions" && kind == "image_url":
+	case path == "/chat/completions" && kind == "image_url", path == "/responses" && kind == "input_image":
+		// 有些 Responses 客户端也用 Chat 的 {"url": ...} 写法。
 		raw = lastJSONMember(part, "image_url").value
 		if firstByte(raw) == '{' {
 			raw = lastJSONMember(raw, "url").value
 		}
-	case path == "/responses" && kind == "input_image":
-		raw = lastJSONMember(part, "image_url").value
 	case path == "/v1/messages" && kind == "image":
 		source := lastJSONMember(part, "source").value
 		var buf [6]byte

@@ -203,7 +203,7 @@ func samplingRefusal(res *http.Response) samplingFields {
 	if f.Code == "unsupported_parameter" && f.Param != "" {
 		return samplingField(f.Param)
 	}
-	msg := strings.TrimSpace(f.Message)
+	msg := strings.TrimSpace(beforeRequestEcho(f.Message))
 	match := defaultSampling.FindStringSubmatch(msg)
 	if match == nil && f.Code != "unsupported_value" && f.Type != "unsupported_value" {
 		match = unsupportedSampling.FindStringSubmatch(msg)

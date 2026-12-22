@@ -79,6 +79,8 @@ func TestBrokenImagesOnWire(t *testing.T) {
 		{"/chat/completions", `"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,CUT"}}]},{"role":"assistant","content":"ok"}]`},
 		{"/chat/completions", `"messages":[{"role":"user","content":[{"type":"image_url","image_url":"data:image/png;base64,CUT"}]}]`},
 		{"/responses", `"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,CUT"}]}]`},
+		{"/responses", `"input":[{"role":"user","content":[{"type":"input_image","image_url":{"url":"data:image/png;base64,CUT","detail":"high"}}]}]`},
+		{"/responses", `"input":[{"type":"function_call_output","call_id":"t","output":[{"type":"input_image","image_url":{"url":"data:image/png;base64,CUT"}}]}]`},
 		{"/responses", `"input":[{"type":"function_call_output","call_id":"t","output":[{"type":"input_image","image_url":"data:image/png;base64,CUT"}]}]`},
 		{"/responses", `"input":[{"type":"custom_tool_call_output","call_id":"t","output":[{"type":"input_image","image_url":"data:image/png;base64,CUT"}]}]`},
 		{"/v1/messages", `"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"CUT"}}]}]`},
@@ -100,7 +102,7 @@ func TestBrokenImagesOnWire(t *testing.T) {
 		}
 		whole := strings.Replace(body, "CUT", good, 1)
 		w = testRequest(s, "POST", tc.path, whole)
-		if w.Code != 200 || got != whole {
+		if w.Code != 200 || got != whole || vision != "true" {
 			t.Errorf("完整图片有改动 %s", got)
 		}
 	}

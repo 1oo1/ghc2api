@@ -47,7 +47,7 @@ func (s *Service) learnRejectedImageCap(res *http.Response, model string) int {
 	if json.Unmarshal(peekErrorBody(res), &wire) != nil {
 		return 0
 	}
-	match := imageCapMessage.FindStringSubmatch(wire.Error.Message)
+	match := imageCapMessage.FindStringSubmatch(beforeRequestEcho(wire.Error.Message))
 	if match == nil || match[1] != model {
 		return 0
 	}

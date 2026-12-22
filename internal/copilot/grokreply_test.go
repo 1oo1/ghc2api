@@ -9,7 +9,7 @@ package copilot
 //   - 请求有 calls（有改名或自定义调用）且上游回复是 2xx 时，回复里模型对这些工具的调用还原成客户端的形式：
 //     自定义调用还原为 custom_tool_call（id fc_→ctc_、input、参数增量改为 input 增量并逐段解码），namespace 调用还原名字与 namespace 并带 encrypted_function_args: []；
 //     SSE 与 JSON 回复都改写，其余事件与错误回复逐字节透传；itemids 的 id 统一在其后，客户端看到一致的 id。
-//   - GPT（同一 /responses）、Grok 的 /chat/completions 与 /v1/messages、calls 为空的 Grok 请求，请求与回复都逐字节不变。
+//   - GPT 未声明该自定义工具、Grok 的 /chat/completions 与 /v1/messages、calls 为空的 Grok 请求，请求与回复都逐字节不变。
 //   - staleitems 的重试请求体基于改写后的请求体，重试成功的回复同样还原。
 
 import (
@@ -766,13 +766,13 @@ func TestGrokReplyJSONRestoresCalls(t *testing.T) {
 const grokChatBody = `{"model":"grok-4.7","stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[` +
 	`{"type":"function","function":{"name":"automation_update","parameters":{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}}]}}}]}`
 
-// TestGrokOtherPathsAndModelsAreVerbatim GPT 走同一 /responses、Grok 走 /chat/completions 与 /v1/messages 时，请求体与回复都逐字节不变：
-// 即使回复里有 apply_patch 的 function_call 与轮换的 id，也不改写（回复里的内容与请求无关，请求没有 calls）。
+// GPT 仅在历史中出现 apply_patch，未在本轮声明它。Grok 的其他协议也不还原工具调用。
 func TestGrokOtherPathsAndModelsAreVerbatim(t *testing.T) {
 	stream := grokBuildSSE(grokUpstreamEvents(grokTurn(false)), "\n", true)
+	gpt := strings.Replace(grokAsGPT(grokCodexRequest), `"type":"custom","name":"apply_patch"`, `"type":"custom","name":"other"`, 1)
 	for _, tc := range []struct{ name, local, upstream, body string }{
-		{"gpt-responses", "/v1/responses", "/responses", grokAsGPT(grokCodexRequest)},
-		{"gpt-responses-without-v1", "/responses", "/responses", grokAsGPT(grokCodexRequest)},
+		{"gpt-responses", "/v1/responses", "/responses", gpt},
+		{"gpt-responses-without-v1", "/responses", "/responses", gpt},
 		{"grok-chat", "/v1/chat/completions", "/chat/completions", grokChatBody},
 		{"grok-chat-without-v1", "/chat/completions", "/chat/completions", grokChatBody},
 		{"grok-messages", "/v1/messages", "/v1/messages",

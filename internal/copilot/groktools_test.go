@@ -11,7 +11,7 @@ package copilot
 //   - grokModel(id)：取最后一个 "/" 之后，小写后以 "grok" 开头。
 //   - flatName(ns, name)：ns__name；超过 64 字节时取前 55 字节 + "_" + sha256(ns+"\x00"+name) 前 4 字节的十六进制。
 //   - objectRoot(ps)：把 function 的 parameters 就地变成根为 object 的 schema，返回是否改动；与上游 provider.ObjectRoot 一致。
-//   - customInput(args)：{"input":字符串} 的 input；否则 arguments 本身若是 JSON 字符串则取其值；否则原文。
+//   - customInput(args)：优先取 input，也接受只有一个字符串参数的对象和单独的 JSON 字符串。
 //   - customStream.feed：逐段读出 arguments 中 input 字符串的已解码文本，读不全的转义与字符留给下一段。
 //   - grokRequest(body)：改写顶层 tools、tool_choice 与 input，返回新请求体和改名/自定义调用表；无改动返回原切片，不修改输入切片。
 //
@@ -533,7 +533,7 @@ func TestObjectRootNestedUnion(t *testing.T) {
 // ---------------------------------------------------------------------------------------------------------------------
 // customInput 与 customStream
 
-// TestCustomInput 取 {"input":字符串} 的 input；否则 arguments 本身若是 JSON 字符串则取其值；否则原文。
+// TestCustomInput 只有一个参数且值为字符串时，也支持上游使用 code 等其他参数名。
 func TestCustomInput(t *testing.T) {
 	patch := "*** Begin Patch\n+\"q\" \\ é 😀 <a>&\t\n*** End Patch\n"
 	marshalled, _ := json.Marshal(map[string]string{"input": patch})
@@ -547,7 +547,9 @@ func TestCustomInput(t *testing.T) {
 		{"lone-string-escapes", `"a\nb"`, "a\nb"},
 		{"input-not-string", `{"input":5}`, `{"input":5}`},
 		{"input-null", `{"input":null}`, `{"input":null}`},
-		{"no-input", `{"other":"x"}`, `{"other":"x"}`},
+		{"other-key", `{"code":"a\nb"}`, "a\nb"},
+		{"multiple-keys", `{"code":"x","path":"y"}`, `{"code":"x","path":"y"}`},
+		{"other-null", `{"code":null}`, `{"code":null}`},
 		{"not-json", `not json`, `not json`},
 		{"truncated", `{"input":"abc`, `{"input":"abc`},
 		{"empty", ``, ``},

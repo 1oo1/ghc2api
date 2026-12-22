@@ -415,6 +415,29 @@ func TestGeminiToolShapesMergesSameTypeObjectUnions(t *testing.T) {
 		`"properties":{"round":{"type":"boolean"},"square":{"type":"boolean"}}}}}`)
 }
 
+// magpie #10473：anyOf 旁的 properties（即使为空）不能遮住分支字段或让 required 指向已丢失的字段。
+func TestGeminiToolShapesMergesSiblingProperties(t *testing.T) {
+	const branches = `{"type":"object","properties":{"kind":{"type":"string","enum":["a"]},"x":{"type":"integer"}},"required":["kind","x"]},` +
+		`{"type":"object","properties":{"kind":{"type":"string","enum":["b"]},"y":{"type":"number"}},"required":["kind"]}`
+	const merged = `{"type":"object","properties":{"kind":{"type":"string","enum":["a","b"]},"x":{"type":"integer"},"y":{"type":"number"}},"required":["kind"]}`
+	for _, tc := range []struct{ name, schema, want string }{
+		{"empty", `{"type":"object","properties":{},"anyOf":[` + branches + `]}`, merged},
+		{"nullable", `{"properties":{},"anyOf":[` + branches + `,{"type":"null"}]}`,
+			`{"anyOf":[` + merged + `,{"type":"null"}]}`},
+		{"siblings", `{"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["base","a"]}},"required":["id"],"anyOf":[` + branches + `]}`,
+			`{"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["base","a","b"]},"x":{"type":"integer"},"y":{"type":"number"}},"required":["id","kind"]}`},
+		{"overlap", `{"properties":{"kind":{"type":"string"}},"required":["kind"],"anyOf":[` + branches + `]}`,
+			`{"type":"object","properties":{"kind":{"type":"string"},"x":{"type":"integer"},"y":{"type":"number"}},"required":["kind"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := geminiOneToolBody(`{"type":"object","properties":{"filter":` + tc.schema + `}}`)
+			for _, fn := range []func([]byte) []byte{geminiToolShapes, geminiPipeline} {
+				assertJSONAt(t, runGeminiTransform(t, fn, body), "tools.0.function.parameters.properties.filter", tc.want)
+			}
+		})
+	}
+}
+
 // TestGeminiToolShapesKeepsNullableUnionsUntyped Codex Desktop 的 move_thread_to_project（#4374）：可空联合（anyOf 或 oneOf，
 // 在属性、数组 items、$defs 里）都按客户端写的样子保留，旁边不写 type：Copilot 的 Gemini 对联合旁的 type 返回 400
 // （上游 TestCopilotGeminiKeepsNullableUnionsUntyped）。单步 geminiToolShapes 没有可改的内容，返回原切片；管线补 type 时也跳过联合节点。

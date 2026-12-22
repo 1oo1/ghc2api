@@ -142,6 +142,17 @@ func TestGeminiImageCapLearnsAndRetries(t *testing.T) {
 	assertImageCapUnchanged(t, sent[0], over)
 }
 
+func TestGeminiImageCapWithEcho(t *testing.T) {
+	reply := strings.Replace(imageCap400, "got 12", `got 12; request payload: {\"images\":[]}`, 1)
+	service, upstream := imageCapService(t, "first", staleSequence(
+		staleReply{status: http.StatusBadRequest, body: reply, contentType: "application/json"},
+		staleReply{status: http.StatusOK, body: imageCapOK, contentType: "application/json"},
+	))
+	over := imageCapChat(imageCapModel, 9, 3)
+	sent := assertImageCapTurn(t, service, upstream, imageCapUpstream, over, http.StatusOK, imageCapOK, 2)
+	assertImageCapTrimmed(t, sent[1], over)
+}
+
 func TestGeminiImageCapPassesThroughWithoutRetry(t *testing.T) {
 	for _, testcase := range []struct {
 		name, path, request, reply string

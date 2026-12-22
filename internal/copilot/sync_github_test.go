@@ -17,6 +17,12 @@ import (
 
 const syncGitHubDenial = `{"message":"Resource not accessible by integration. For more on scraping GitHub, review our Terms of Service."}`
 
+func TestGitHubDenialIgnoresRequestEcho(t *testing.T) {
+	if explicitGitHubDenial(nil, []byte(`{"message":"Denied; request_body: {\"text\":\"API rate limit exceeded\"}"}`)) {
+		t.Fatal("请求回显中的限流措辞不应触发账号退避")
+	}
+}
+
 func syncGitHubReply(w http.ResponseWriter, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Retry-After", "90")

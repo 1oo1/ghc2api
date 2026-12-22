@@ -304,19 +304,7 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 		for k, v := range m {
 			switch k {
 			case "properties":
-				props, _ := merged[k].(map[string]any)
-				if props == nil {
-					props = map[string]any{}
-				}
-				pm, _ := v.(map[string]any)
-				for n, pv := range pm {
-					if have, has := props[n]; !has {
-						props[n] = pv
-					} else {
-						props[n] = joinEnums(have, pv)
-					}
-				}
-				merged[k] = props
+				mergeProperties(merged, v)
 			case "enum":
 				es, _ := merged[k].([]any)
 				for _, e := range asList(v) {
@@ -330,7 +318,7 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 				}
 				merged[k] = es
 			case "required":
-				// 只保留每个分支都要求的字段，见下
+				// 各分支共同要求的字段稍后追加到父节点的 required。
 			default:
 				if _, has := merged[k]; !has {
 					merged[k] = v
@@ -343,13 +331,16 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 			delete(merged, "enum") // 有分支没有 enum，等于接受任何值
 		}
 	}
-	if req := commonRequired(typed); len(req) > 0 {
-		merged["required"] = req
+	if req := mergedRequired(asList(s["required"]), typed); len(req) > 0 {
+		s["required"] = req
 	}
 	delete(s, key)
 	for k, v := range merged {
 		if _, has := s[k]; !has {
 			s[k] = v
+		} else if k == "properties" {
+			// 同级 properties 即使为空，也要并入分支字段，避免只留下 required。
+			mergeProperties(s, v)
 		}
 	}
 	if nullable {
@@ -365,8 +356,24 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 	return true
 }
 
-// commonRequired 返回每个分支都 required 的字段名（排序）。
-func commonRequired(typed []map[string]any) []any {
+// mergeProperties 合并对象属性。父节点与分支、不同分支之间的同名属性使用同一套枚举合并规则。
+func mergeProperties(schema map[string]any, properties any) {
+	dst, _ := schema["properties"].(map[string]any)
+	src, _ := properties.(map[string]any)
+	if dst == nil {
+		dst = make(map[string]any, len(src))
+		schema["properties"] = dst
+	}
+	for name, prop := range src {
+		if have, ok := dst[name]; ok {
+			prop = joinEnums(have, prop)
+		}
+		dst[name] = prop
+	}
+}
+
+// mergedRequired 保留父节点原有顺序，按名称排序追加还未列出的、所有分支共同要求的字段。
+func mergedRequired(own []any, typed []map[string]any) []any {
 	count := map[string]int{}
 	for _, m := range typed {
 		seen := map[string]bool{}
@@ -377,6 +384,11 @@ func commonRequired(typed []map[string]any) []any {
 			}
 		}
 	}
+	for _, r := range own {
+		if n, ok := r.(string); ok {
+			delete(count, n)
+		}
+	}
 	var names []string
 	for n, c := range count {
 		if c == len(typed) {
@@ -384,11 +396,10 @@ func commonRequired(typed []map[string]any) []any {
 		}
 	}
 	sort.Strings(names)
-	out := make([]any, len(names))
-	for i, n := range names {
-		out[i] = n
+	for _, n := range names {
+		own = append(own, n)
 	}
-	return out
+	return own
 }
 
 func asList(v any) []any { l, _ := v.([]any); return l }

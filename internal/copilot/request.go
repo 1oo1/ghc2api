@@ -107,9 +107,9 @@ func (b upstreamBody) Read(p []byte) (int, error) {
 
 // streamResponse 把上游回复透传给客户端，SSE 回复每读到一段就 flush。
 // /responses 的 SSE 统一输出项 id，Chat 的成功 SSE 补齐缺失的 chunk object。
-// restore 非空时（仅 Grok 的 /responses 且请求有改名或自定义调用，见 grokreply.go）且上游状态是 2xx，回复里模型的调用先被还原：
+// restore 非空时（/responses 有改名或自定义工具，见 grokreply.go）且上游状态是 2xx，回复里模型的调用先被还原：
 // SSE 流在 itemIDTidy 之前经 restore 改写；JSON 回复读完整后改写，Content-Length 随之更新。错误状态的回复不改写。
-func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, res *http.Response, path string, restore *grokRestorer, geminiFree geminiFreeTools) {
+func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, res *http.Response, path string, restore *responseToolRestorer, geminiFree geminiFreeTools) {
 	if res.StatusCode/100 != 2 {
 		restore, geminiFree = nil, nil
 	}
@@ -125,7 +125,7 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 	}
 	adaptGeminiStream := stream && len(geminiFree) != 0
 	chatStream := stream && path == "/chat/completions" && res.StatusCode/100 == 2
-	if chatStream {
+	if chatStream || stream && path == "/responses" {
 		w.Header().Del("Content-Length")
 	}
 	if !adaptGeminiStream {
@@ -150,7 +150,7 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 	_ = controller.Flush()
 	var tidy *itemIDTidy
 	if path == "/responses" {
-		tidy = &itemIDTidy{}
+		tidy = &itemIDTidy{restore: restore}
 	}
 	// send 写出一段字节并 flush；返回 false 表示客户端已不可写。
 	send := func(b []byte) bool {
@@ -188,9 +188,6 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 		n, err := body.Read(buffer)
 		if n > 0 {
 			chunk := buffer[:n]
-			if restore != nil {
-				chunk = restore.write(chunk)
-			}
 			if tidy != nil {
 				chunk = tidy.write(chunk)
 			}
@@ -199,18 +196,10 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 			}
 		}
 		if err != nil {
-			// 两层都只输出完整事件：restore 的不完整尾部经 tidy 缓存后与它自己的尾部一起原样写出。
-			var rest []byte
-			if restore != nil {
-				rest = restore.flush()
-				if tidy != nil {
-					rest = tidy.write(rest)
-				}
-			}
+			// 还原和 id 统一只处理完整事件，不完整的尾部原样写出。
 			if tidy != nil {
-				rest = append(rest, tidy.flush()...)
+				send(tidy.flush())
 			}
-			send(rest)
 			return
 		}
 	}

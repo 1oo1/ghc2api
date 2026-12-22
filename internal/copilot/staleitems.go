@@ -25,7 +25,7 @@ import (
 // 401 且正文含 "does not belong to this connection"，或 400 且正文同时含 "encrypted content" 与 "could not be verified"。
 // 正文匹配不区分大小写。
 func staleItemError(status int, body []byte) bool {
-	text := strings.ToLower(string(body))
+	text := strings.ToLower(errorTextWithoutEcho(body))
 	switch status {
 	case http.StatusUnauthorized:
 		return strings.Contains(text, "does not belong to this connection")

@@ -78,7 +78,7 @@ func explicitGitHubDenial(header http.Header, body []byte) bool {
 	} else {
 		return false
 	}
-	message = strings.ToLower(message)
+	message = strings.ToLower(beforeRequestEcho(message))
 	for _, phrase := range []string{
 		"for more on scraping github",
 		"github terms of service",

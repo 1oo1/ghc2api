@@ -417,16 +417,19 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		body, geminiFree = geminiFreeRequest(body)
 		body = geminiFitSchemas(body)
 	}
-	// Copilot 前面的 Grok 对自定义工具、namespace 工具与根联合的参数返回裸的 400/422，转发前改写（见 groktools.go）；
-	// 有改名或自定义调用时，2xx 回复里模型的调用要还原（见 grokreply.go）。其后的重试请求体基于改写后的请求体。
-	var restore *grokRestorer
-	if path == "/responses" && grokModel(model) {
+	// Grok 需要在请求中改写工具。其他模型只登记声明，供回复中误作 function 的自定义工具还原。
+	var restore *responseToolRestorer
+	if path == "/responses" {
 		var calls grokCalls
-		body, calls = grokRequest(body)
-		// namespace 摊平后 tools 可能为空（里面只有 function 与 custom 之外的工具），此时 tool_choice 同样要去掉。
-		body = withoutLoneToolChoice(body)
+		if grokModel(model) {
+			body, calls = grokRequest(body)
+			// namespace 摊平后 tools 可能为空，此时 tool_choice 同样要去掉。
+			body = withoutLoneToolChoice(body)
+		} else {
+			calls = declaredCustomTools(body)
+		}
 		if len(calls) > 0 {
-			restore = newGrokRestorer(calls)
+			restore = newResponseToolRestorer(calls)
 		}
 	}
 	// 写超时只针对响应写入，因此包装放在读取请求体之后（读取阶段不写响应）。请求结束时不清除截止时间，见 generationWriter。
@@ -557,5 +560,5 @@ func modelRefusal(body []byte) bool {
 	_ = json.Unmarshal(wire.Error.Code, &code) // 非字符串时保持空串
 	_ = json.Unmarshal(wire.Error.Message, &message)
 	return code == "model_not_supported" ||
-		strings.Contains(strings.ToLower(message), "requested model is not supported")
+		strings.Contains(strings.ToLower(beforeRequestEcho(message)), "requested model is not supported")
 }

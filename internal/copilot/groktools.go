@@ -10,7 +10,7 @@ package copilot
 // 本项目没有翻译层，按下面的请求改写（grokRequest）与回复还原（grokreply.go）实现同样的语义。
 // 移植自 magpie 的 internal/provider/grok.go（GrokFlatBody、grokFlat、flatCall、FlatName）与
 // internal/gateway/responses.go（customSchema、customDescription、工具提供与历史项转换）。
-// 由 handleGeneration 在 path == "/responses" 且 grokModel(model) 时调用；本文件的函数不检查模型。
+// handleGeneration 只对 Grok 的 /responses 调用 grokRequest，其他 Responses 模型只读 declaredCustomTools。
 
 import (
 	"bytes"
@@ -32,14 +32,14 @@ func grokModel(id string) bool {
 	return strings.HasPrefix(strings.ToLower(id), "grok")
 }
 
-// grokCall 是请求改写后发给上游的一个工具（或历史里的调用）与客户端声明它时的样子：回复里模型对它的调用据此还原。
+// grokCall 记录客户端声明的工具，供回复还原。非 Grok 的 Responses 也复用这张表，只登记本轮声明的自定义工具。
 type grokCall struct {
 	Namespace string // 客户端声明时所在的 namespace；空表示没有（或是 functions）
 	Name      string // 客户端声明时的名字
-	Custom    bool   // 客户端声明的是自定义工具，上游当 function 看
+	Custom    bool   // 客户端声明的是自定义工具
 }
 
-// grokCalls 是一个请求的调用表，键为发给上游的名字（摊平后的名字，或自定义工具的原名）。只属于这一个请求，不跨请求共享。
+// grokCalls 是一个请求的调用表，键为回复里可能出现的函数名（摊平后的名字，或自定义工具的原名）。
 type grokCalls map[string]grokCall
 
 // flatName 是 namespace 里的工具发给只认平名字的模型时的名字：ns__name（Codex 给 MCP 服务的工具起名的方式）。
@@ -59,6 +59,55 @@ func offeredName(ns, name string) (offered string, renamed bool) {
 		return name, false
 	}
 	return flatName(ns, name), true
+}
+
+// declaredCustomTools 只读本轮 tools。即使请求原样转发，模型仍可能把自定义工具作为 function_call 返回。
+// 同名函数和不同 namespace 摊平后重名时无法确定调用对象，保留原回复。
+func declaredCustomTools(body []byte) grokCalls {
+	if !bytes.Contains(body, []byte(`"custom"`)) && !bytes.Contains(body, []byte(`\u`)) {
+		return nil
+	}
+	tools := lastJSONMember(body, "tools").value
+	if !bytes.Contains(tools, []byte(`"custom"`)) && !bytes.Contains(tools, []byte(`\u`)) {
+		return nil
+	}
+	calls := grokCalls{}
+	type tool struct{ Type, Name string }
+	record := func(ns string, t tool) {
+		if t.Name == "" || t.Type != "custom" && t.Type != "function" {
+			return
+		}
+		name, _ := offeredName(ns, t.Name)
+		call := grokCall{Namespace: ns, Name: t.Name, Custom: t.Type == "custom"}
+		if prev, seen := calls[name]; seen && prev != call {
+			call = grokCall{}
+		}
+		calls[name] = call
+	}
+	eachObject(tools, func(raw []byte) bool {
+		var t tool
+		if json.Unmarshal(raw, &t) != nil {
+			return true
+		}
+		if t.Type == "namespace" && t.Name != "" && t.Name != liteNamespace {
+			eachObject(lastJSONMember(raw, "tools").value, func(inner []byte) bool {
+				var child tool
+				if json.Unmarshal(inner, &child) == nil {
+					record(t.Name, child)
+				}
+				return true
+			})
+		} else {
+			record("", t)
+		}
+		return true
+	})
+	for name, call := range calls {
+		if !call.Custom {
+			delete(calls, name)
+		}
+	}
+	return calls
 }
 
 // customSchema 是自定义工具当 function 发时的 parameters：只有一个 input 字符串。

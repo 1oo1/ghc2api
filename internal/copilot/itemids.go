@@ -16,8 +16,9 @@ type itemIDOf struct {
 // 会导致消息重复、web search 一直处于开始状态。这里把同一 output_index 的 id 统一改回 added 时的 id；
 // id 本已一致的流逐字节透传。零值可直接使用。
 type itemIDTidy struct {
-	buf []byte
-	ids map[int64]itemIDOf // output_index → 添加时的 id 与 type
+	buf     []byte
+	ids     map[int64]itemIDOf    // output_index → 添加时的 id 与 type
+	restore *responseToolRestorer // 可选，与 id 统一共用一次事件切分
 }
 
 // write 追加上游字节，返回其中已完整的事件（可能经过改写）；不完整的部分留待后续。
@@ -117,12 +118,17 @@ func parseItem(raw json.RawMessage) (id string, hasID bool, typ string) {
 	return id, hasID, typ
 }
 
-// event 整理单个完整事件，返回新的字节切片（不与 buf 共享）。
+// event 先还原工具，再统一输出项 id。rewriteEvents 会将结果复制到输出，未改动的事件可直接返回。
 func (t *itemIDTidy) event(ev []byte) []byte {
-	unchanged := func() []byte { return append([]byte(nil), ev...) }
+	if t.restore != nil {
+		ev = t.restore.event(ev)
+		if len(ev) == 0 {
+			return nil
+		}
+	}
 	data := eventData(ev)
 	if len(data) == 0 || !json.Valid(data) {
-		return unchanged()
+		return ev
 	}
 	var head struct {
 		Type        json.RawMessage `json:"type"`
@@ -132,11 +138,10 @@ func (t *itemIDTidy) event(ev []byte) []byte {
 		Response    json.RawMessage `json:"response"`
 	}
 	if json.Unmarshal(data, &head) != nil {
-		return unchanged()
+		return ev
 	}
 	typ, _ := rawString(head.Type)
-	var index int64
-	hasIndex := len(head.OutputIndex) > 0 && json.Unmarshal(head.OutputIndex, &index) == nil
+	index, hasIndex := rawInt(head.OutputIndex)
 	itemID, hasItemID, itemType := parseItem(head.Item)
 
 	switch typ {
@@ -147,27 +152,27 @@ func (t *itemIDTidy) event(ev []byte) []byte {
 			}
 			t.ids[index] = itemIDOf{id: itemID, typ: itemType}
 		}
-		return unchanged()
+		return ev
 	case "response.completed", "response.incomplete", "response.failed":
 		return t.summary(ev, data, head.Response)
 	}
 
 	if !hasIndex {
-		return unchanged()
+		return ev
 	}
 	known, ok := t.ids[index]
 	if !ok {
-		return unchanged()
+		return ev
 	}
 	topID, hasTopID := rawString(head.ItemID)
 	needTop := hasTopID && topID != known.id
 	needItem := hasItemID && itemID != known.id && (known.typ == "" || itemType == known.typ)
 	if !needTop && !needItem {
-		return unchanged()
+		return ev
 	}
 	m, ok := decodeObject(data)
 	if !ok {
-		return unchanged()
+		return ev
 	}
 	if needTop {
 		m["item_id"] = known.id
@@ -182,12 +187,11 @@ func (t *itemIDTidy) event(ev []byte) []byte {
 
 // summary 整理 completed/incomplete/failed 事件中 response.output 各项的 id。
 func (t *itemIDTidy) summary(ev, data []byte, response json.RawMessage) []byte {
-	unchanged := func() []byte { return append([]byte(nil), ev...) }
 	var resp struct {
 		Output []json.RawMessage `json:"output"`
 	}
 	if len(response) == 0 || json.Unmarshal(response, &resp) != nil {
-		return unchanged()
+		return ev
 	}
 	fix := map[int]string{}
 	for i, raw := range resp.Output {
@@ -201,11 +205,11 @@ func (t *itemIDTidy) summary(ev, data []byte, response json.RawMessage) []byte {
 		}
 	}
 	if len(fix) == 0 {
-		return unchanged()
+		return ev
 	}
 	m, ok := decodeObject(data)
 	if !ok {
-		return unchanged()
+		return ev
 	}
 	r, _ := m["response"].(map[string]any)
 	output, _ := r["output"].([]any)
