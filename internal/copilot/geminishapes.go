@@ -48,12 +48,17 @@ func geminiToolShapes(body []byte) []byte {
 		return body
 	}
 	changed := false
+	work := schemaWork(64<<20) + 32*schemaWork(len(tools))
 	for _, tool := range list {
 		m, _ := tool.(map[string]any)
 		fn, _ := m["function"].(map[string]any)
 		for _, schema := range []any{fn["parameters"], m["parameters"], m["input_schema"]} {
 			if root, ok := schema.(map[string]any); ok {
-				changed = shapeForGemini(root, true, &shapeScope{top: root, derefs: derefBudget, targets: map[string]derefTarget{}}) || changed
+				scope := &shapeScope{top: root, derefs: derefBudget, targets: map[string]derefTarget{}, work: &work}
+				changed = shapeForGemini(root, true, scope) || changed
+				if work < 0 {
+					return body // 不发半份折叠结果
+				}
 			}
 		}
 	}
@@ -72,11 +77,12 @@ func geminiToolShapes(body []byte) []byte {
 // 线性放大成「联合数 × D」（148KB 的请求可放大到 49MB，分配约 2GB）；预算限制这个放大倍数。
 // 只有真正写进输出的拷贝才扣预算：联合被去掉、分支类型不一致、可空的单分支联合这些丢弃拷贝的路径不扣（mergeUnion 在这些路径上
 // 恢复预算）。正常 schema 只内联个位数份。用尽后再遇到的 $ref 分支按无法解析处理（与上游对解析不了的 $ref 相同，该联合被去掉）。
-// 偏离上游（上游没有预算），与 objectRootRefBudget 同理。
+// 此限制独立于整个请求共享的工作量上限。
 const derefBudget = 256
 
 // shapeScope 是改写一个工具 schema 时沿递归共享的状态。
 type shapeScope struct {
+	work    *schemaWork
 	top     map[string]any         // 工具 schema 的根（本地 $ref 所指的 $defs 在其中）
 	derefs  int                    // 还能内联的 $ref 拷贝数，见 derefBudget
 	version int                    // $defs、definitions 的项被处理过的次数；缓存里版本不同的条目作废（目标可能已被改写）
@@ -92,6 +98,9 @@ type derefTarget struct {
 // shapeForGemini 就地改写 schema s（及其之下的子 schema），返回是否有改动。root 表示 s 是工具 schema 的根，sc 是这个工具 schema
 // 的共享状态。
 func shapeForGemini(s map[string]any, root bool, sc *shapeScope) bool {
+	if !sc.work.take(8) {
+		return false
+	}
 	changed := false
 	// 先处理子 schema，使联合是按已适配的分支来判断的。映射内按键排序，使同一个请求体总是得到同一个结果
 	// （联合分支的 $ref 会读到已被改写的 $defs 项，顺序不同结果会不同）。
@@ -122,6 +131,9 @@ func shapeForGemini(s map[string]any, root bool, sc *shapeScope) bool {
 		}
 	}
 
+	if *sc.work < 0 {
+		return false
+	}
 	// 元组：改成一个 items schema
 	tuple, hasPrefix := s["prefixItems"].([]any)
 	if l, ok := s["items"].([]any); ok {
@@ -130,7 +142,7 @@ func shapeForGemini(s map[string]any, root bool, sc *shapeScope) bool {
 	if _, has := s["prefixItems"]; has || hasPrefix {
 		delete(s, "prefixItems")
 		if _, isSchema := s["items"].(map[string]any); !isSchema {
-			s["items"] = tupleItems(tuple)
+			s["items"] = tupleItems(tuple, sc.work)
 			if m, ok := s["items"].(map[string]any); ok {
 				shapeForGemini(m, false, sc)
 			}
@@ -198,18 +210,15 @@ func allStrings(es []any) bool {
 }
 
 // tupleItems 返回元组各位置共用的 items schema：去重后只有一种就是它，有多种则是它们的 anyOf，没有则是 {}。
-func tupleItems(prefix []any) any {
+func tupleItems(prefix []any, work *schemaWork) any {
 	var uniq []any
+	seen := schemaValues{}
 	for _, p := range prefix {
 		m, ok := p.(map[string]any)
 		if !ok {
 			continue
 		}
-		dup := false
-		for _, u := range uniq {
-			dup = dup || reflect.DeepEqual(u, m)
-		}
-		if !dup {
+		if len(prefix) == 1 || seen.add(work, m) {
 			uniq = append(uniq, m)
 		}
 	}
@@ -300,19 +309,16 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 		return discard(false)
 	}
 	merged := map[string]any{}
+	enums := schemaValues{}
 	for _, m := range typed {
 		for k, v := range m {
 			switch k {
 			case "properties":
-				mergeProperties(merged, v)
+				mergeProperties(merged, v, sc.work)
 			case "enum":
 				es, _ := merged[k].([]any)
 				for _, e := range asList(v) {
-					dup := false
-					for _, x := range es {
-						dup = dup || reflect.DeepEqual(x, e)
-					}
-					if !dup {
+					if enums.add(sc.work, e) {
 						es = append(es, e)
 					}
 				}
@@ -331,7 +337,7 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 			delete(merged, "enum") // 有分支没有 enum，等于接受任何值
 		}
 	}
-	if req := mergedRequired(asList(s["required"]), typed); len(req) > 0 {
+	if req := mergedRequired(asList(s["required"]), typed, sc.work); len(req) > 0 {
 		s["required"] = req
 	}
 	delete(s, key)
@@ -340,7 +346,7 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 			s[k] = v
 		} else if k == "properties" {
 			// 同级 properties 即使为空，也要并入分支字段，避免只留下 required。
-			mergeProperties(s, v)
+			mergeProperties(s, v, sc.work)
 		}
 	}
 	if nullable {
@@ -357,25 +363,31 @@ func mergeUnion(s map[string]any, key string, alts []any, sc *shapeScope) bool {
 }
 
 // mergeProperties 合并对象属性。父节点与分支、不同分支之间的同名属性使用同一套枚举合并规则。
-func mergeProperties(schema map[string]any, properties any) {
+func mergeProperties(schema map[string]any, properties any, work *schemaWork) {
 	dst, _ := schema["properties"].(map[string]any)
 	src, _ := properties.(map[string]any)
+	if !work.take(64 * len(src)) {
+		return
+	}
 	if dst == nil {
 		dst = make(map[string]any, len(src))
 		schema["properties"] = dst
 	}
 	for name, prop := range src {
 		if have, ok := dst[name]; ok {
-			prop = joinEnums(have, prop)
+			prop = joinEnums(have, prop, work)
 		}
 		dst[name] = prop
 	}
 }
 
 // mergedRequired 保留父节点原有顺序，按名称排序追加还未列出的、所有分支共同要求的字段。
-func mergedRequired(own []any, typed []map[string]any) []any {
+func mergedRequired(own []any, typed []map[string]any, work *schemaWork) []any {
 	count := map[string]int{}
 	for _, m := range typed {
+		if !work.take(64 * len(asList(m["required"]))) {
+			return nil
+		}
 		seen := map[string]bool{}
 		for _, r := range asList(m["required"]) {
 			if n, ok := r.(string); ok && !seen[n] {
@@ -426,13 +438,19 @@ func guessType(m map[string]any) string {
 // 拷贝里还有引用（环不会被展开）或内联预算已用尽（derefBudget）时返回 nil。每次成功返回消耗一份预算（调用方丢弃拷贝时负责恢复）。
 // 目标的序列化结果按 $ref 缓存，每次成功仍解码出一份独立的拷贝（调用方会改写它）。
 func derefLocal(sc *shapeScope, ref string) map[string]any {
-	if sc.derefs <= 0 {
+	if sc.derefs <= 0 || *sc.work < 0 {
 		return nil
 	}
 	t, ok := sc.targets[ref]
 	if !ok || t.version != sc.version {
 		t = derefTarget{raw: marshalDefinition(sc.top, ref), version: sc.version}
+		// 含嵌套引用的目标也已序列化，先计入开销再缓存不可展开的结果。
+		if !sc.work.take(8*len(t.raw)) || bytes.Contains(t.raw, []byte(`"$ref"`)) {
+			t.raw = nil
+		}
 		sc.targets[ref] = t
+	} else if !sc.work.take(8 * len(t.raw)) {
+		return nil
 	}
 	if t.raw == nil {
 		return nil
@@ -447,7 +465,7 @@ func derefLocal(sc *shapeScope, ref string) map[string]any {
 	return out
 }
 
-// marshalDefinition 返回本地引用 ref 在 top 中指向的 schema 的 JSON 原文；引用是其他形式、目标不存在或其中还有 $ref 时返回 nil。
+// marshalDefinition 返回本地引用 ref 在 top 中指向的 schema 的 JSON 原文；引用是其他形式或目标不存在时返回 nil。
 func marshalDefinition(top map[string]any, ref string) []byte {
 	var defs any
 	switch {
@@ -464,7 +482,7 @@ func marshalDefinition(top map[string]any, ref string) []byte {
 		return nil
 	}
 	raw, ok := marshalLiteral(target)
-	if !ok || bytes.Contains(raw, []byte(`"$ref"`)) {
+	if !ok {
 		return nil
 	}
 	return raw
@@ -472,7 +490,7 @@ func marshalDefinition(top map[string]any, ref string) []byte {
 
 // joinEnums 返回两个分支都有的同名属性的合并结果：二者都是字符串 enum 时取并集（判别字段的 "project" 与 "none"）；
 // 有一边没有 enum 就是接受任何值，去掉 enum；类型不同时取第一个。
-func joinEnums(a, b any) any {
+func joinEnums(a, b any, work *schemaWork) any {
 	am, _ := a.(map[string]any)
 	bm, _ := b.(map[string]any)
 	// type 可能是数组（["string","null"]），不能直接用 != 比较两个 any（同为切片会 panic）
@@ -494,17 +512,20 @@ func joinEnums(a, b any) any {
 	if !aHas {
 		return a
 	}
+	if !work.take(16 * len(ae)) {
+		return a
+	}
 	out := map[string]any{}
 	for k, v := range am {
 		out[k] = v
 	}
 	joined := append([]any{}, ae...)
+	seen := schemaValues{}
+	for _, e := range ae {
+		seen.add(work, e)
+	}
 	for _, e := range bem {
-		dup := false
-		for _, x := range joined {
-			dup = dup || reflect.DeepEqual(x, e)
-		}
-		if !dup {
+		if seen.add(work, e) {
 			joined = append(joined, e)
 		}
 	}

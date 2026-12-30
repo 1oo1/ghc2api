@@ -5,8 +5,6 @@ package copilot
 // 只用于体积很小的值（工具 schema）；请求体、messages 这类可能很大的部分仍用 jsonscan.go 的按需定位，不建树。
 // 调用方须保证输入已通过 json.Valid；对非法输入返回 nil 而不 panic。
 
-import "strconv"
-
 // maxJSONTreeDepth 是建树时容器的最大嵌套深度，与 encoding/json 的上限一致；合法 JSON 不会超过它，限制只为非法输入时不耗尽栈。
 const maxJSONTreeDepth = 10000
 
@@ -146,26 +144,4 @@ func (n *jsonNode) text() string {
 		return ""
 	}
 	return string(n.raw)
-}
-
-// pointer 按 JSON 指针的各段在 n 之下取值：对象按键，数组按下标；路径上有一段取不到时返回 nil。
-func (n *jsonNode) pointer(tokens []string) *jsonNode {
-	for _, tok := range tokens {
-		switch {
-		case n.isObject():
-			n = n.get(tok)
-		case n.isArray():
-			i, err := strconv.Atoi(tok)
-			if err != nil || i < 0 || i >= len(n.kids) {
-				return nil
-			}
-			n = n.kids[i]
-		default:
-			return nil
-		}
-		if n == nil {
-			return nil
-		}
-	}
-	return n
 }

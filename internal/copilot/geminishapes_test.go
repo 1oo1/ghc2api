@@ -1122,3 +1122,31 @@ func TestGeminiToolShapesRefCopiesAreIndependent(t *testing.T) {
 		`"u4":{"anyOf":[{"$ref":"#/$defs/D"},{"type":"null"}]}},`+
 		`"$defs":{"D":`+d+`,"Z":{"type":"object","properties":{"kind":{"type":"string","enum":["a"]},"name":{"type":"string"},"extra3":{"type":"string"}}}}}`)
 }
+
+func TestGeminiToolShapesSharedWorkLimit(t *testing.T) {
+	// 可空的引用分支最后会保留原文，不占内联次数，但解析大定义也要消耗工作量。
+	def := `{"type":"string","description":"` + strings.Repeat("x", 64<<10) + `"}`
+	props := geminiNumbered("p", 80, func(int) string { return `{"anyOf":[{"$ref":"#/$defs/d"},{"type":"null"}]}` })
+	schema := `{"type":"object","properties":{` + props + `,"needs":{"type":"array"}},"$defs":{"d":` + def + `}}`
+	tool := `{"type":"function","parameters":` + schema + `}`
+	one := `{"tools":[` + tool + `]}`
+	if got := geminiToolShapes([]byte(one)); string(got) == one {
+		t.Fatal("单个工具未超限，应补 items")
+	}
+	two := `{"tools":[` + tool + "," + tool + `]}`
+	assertUnchangedSlice(t, geminiToolShapes, two)
+}
+
+func TestGeminiShapeDistinctValues(t *testing.T) {
+	schema := `{"type":"object","properties":{"v":{"anyOf":[{"type":"string","enum":[true,"true",1,"1",1.0,{"b":2,"a":1}]},{"type":"string","enum":[true,"1",{"a":1,"b":2}]}]}}}`
+	got := geminiToolShapes([]byte(geminiOneToolBody(schema)))
+	assertJSONAt(t, got, "tools.0.function.parameters.properties.v.enum", `[true,"true",1,"1",1.0,{"a":1,"b":2}]`)
+}
+
+func TestGeminiShapesChargeRejectedReference(t *testing.T) {
+	work := schemaWork(128)
+	scope := &shapeScope{top: map[string]any{"$defs": map[string]any{"a": map[string]any{"$ref": "#/$defs/b", "description": strings.Repeat("x", 256)}}}, targets: map[string]derefTarget{}, derefs: derefBudget, work: &work}
+	if derefLocal(scope, "#/$defs/a") != nil || work >= 0 {
+		t.Fatal("含嵌套引用的定义已序列化，丢弃的结果也应计入工作量")
+	}
+}

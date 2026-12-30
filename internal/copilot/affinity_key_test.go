@@ -175,6 +175,7 @@ func TestSessionKeyBodySources(t *testing.T) {
 		{"conv", []affinityFieldSource{
 			{"conversation.id", affinityFields("conversation", "id")},
 			{"conversation", func(id string) map[string]any { return map[string]any{"conversation": id} }},
+			{"labels.conversation_id", affinityFields("labels", "conversation_id")},
 			{"conversation_id", affinityFields("conversation_id")},
 			{"conversationId", affinityFields("conversationId")},
 			{"chat_id", affinityFields("chat_id")},
@@ -374,8 +375,12 @@ func TestSessionKeySignalPriority(t *testing.T) {
 			affinityKeyReq{fields: map[string]any{"conversation": "hi"}},
 			affinityKeyReq{fields: map[string]any{"metadata": map[string]any{"user_id": "lo-a"}}},
 			affinityKeyReq{fields: map[string]any{"metadata": map[string]any{"user_id": "lo-b"}}}},
-		{"user-id-优于-conversation-id",
+		{"user-id-优于-labels-conversation-id",
 			affinityKeyReq{fields: map[string]any{"metadata": map[string]any{"user_id": "hi"}}},
+			affinityKeyReq{fields: affinityFields("labels", "conversation_id")("lo-a")},
+			affinityKeyReq{fields: affinityFields("labels", "conversation_id")("lo-b")}},
+		{"labels-conversation-id-优于-conversation-id",
+			affinityKeyReq{fields: affinityFields("labels", "conversation_id")("hi")},
 			affinityKeyReq{fields: map[string]any{"conversation_id": "lo-a"}},
 			affinityKeyReq{fields: map[string]any{"chat_id": "lo-b"}}},
 		{"conversation-id-优于-内容兜底",
@@ -391,6 +396,74 @@ func TestSessionKeySignalPriority(t *testing.T) {
 				if got := affinityKeyOf(t, path, merged.headers, merged.fields); got != want {
 					t.Fatalf("高优先级信号存在时低优先级取值影响了会话键: %s != %s", got, want)
 				}
+			}
+		})
+	}
+}
+
+func TestSessionKeyAntigravityInstructions(t *testing.T) {
+	const id = "77c19910-6da4-49b3-8200-4430a60911f6"
+	const app = "App Data Directory: /app"
+	const conv = "Conversation ID: " + id
+	const artifact = "Artifact Directory Path: /app/brain/" + id
+	const triplet = app + "\n" + conv + "\n" + artifact
+	const other = "abc12345-1234-1234-1234-123456789abc"
+	const path = "/responses"
+	want := affinityKeyOf(t, path, map[string]string{"X-Http-Session-Id": id}, nil)
+	generic := map[string]string{"X-Session-ID": "generic"}
+	for name, fields := range map[string]map[string]any{
+		"instructions":  {"instructions": triplet, "prompt_cache_key": "cache"},
+		"system blocks": {"system": []any{artifact + "/", 123, map[string]any{"text": conv + "\n" + app}}},
+		"parts":         {"systemInstruction": map[string]any{"parts": []any{app, conv, map[string]any{"text": artifact}}}},
+		"Windows": {"system_instruction": map[string]any{"text": app + "\r\nConversation ID: " + strings.ToUpper(id) +
+			"\r\nArtifact Directory Path: C:\\app\\BRAIN\\" + id + "\\\r\n"}},
+		"first valid field": {"instructions": triplet, "system": strings.ReplaceAll(triplet, id, other)},
+		"last valid group":  {"instructions": strings.ReplaceAll(triplet, id, other) + "\n" + triplet + "\nConversation ID: invalid"},
+		"20 line span":      {"instructions": app + strings.Repeat("\n", 19) + conv + "\n" + artifact},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := affinityKeyOf(t, path, generic, fields); got != want {
+				t.Fatalf("会话键 = %q, want 与 X-Http-Session-Id 同键 %q", got, want)
+			}
+		})
+	}
+	raw := strings.Replace(string(affinityBody(t, map[string]any{"system": triplet})), "Conversation ID:", "Conversation\\u0020ID\\u003a", 1)
+	if got := affinityKeyRaw(t, "/v1/messages", nil, raw); got != want {
+		t.Fatal("转义的系统文本未识别")
+	}
+
+	for name, req := range map[string]affinityKeyReq{
+		"agy header":                    {headers: map[string]string{"X-Http-Session-Id": "explicit"}},
+		"codex":                         {headers: map[string]string{"Session-Id": "explicit"}},
+		"claude":                        {fields: affinityFields("metadata", "user_id")("user_a_account_b_session_123")},
+		"cascade":                       {fields: affinityFields("labels", "cascade_id")("explicit")},
+		"explicit session":              {fields: affinityFields("extra_body", "sessionId")("explicit")},
+		"generic with explicit session": {headers: generic, fields: map[string]any{"session_id": "explicit"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := affinityKeyOf(t, path, req.headers, req.fields)
+			merged := affinityMergeReq(req, affinityKeyReq{fields: map[string]any{"instructions": triplet}})
+			if got := affinityKeyOf(t, path, merged.headers, merged.fields); got != before {
+				t.Fatal("系统文本覆盖了优先级更高的会话来源")
+			}
+		})
+	}
+
+	for name, fields := range map[string]map[string]any{
+		"partial":          {"instructions": conv + "\n" + artifact},
+		"mismatch":         {"system": strings.Replace(triplet, id, other, 1)},
+		"invalid UUID":     {"system": strings.ReplaceAll(triplet, id, "invalid")},
+		"wrong path":       {"instructions": strings.Replace(triplet, "/brain/", "/mybrain/", 1)},
+		"21 line span":     {"system": app + strings.Repeat("\n", 20) + conv + "\n" + artifact},
+		"empty app":        {"system": app + "\nApp Data Directory:  \n" + conv + "\n" + artifact},
+		"different fields": {"instructions": app, "system": conv + "\n" + artifact},
+		"array in text":    {"system": map[string]any{"text": []string{triplet}}},
+		"user text":        {"input": triplet},
+		"nested request":   {"request": map[string]any{"system": triplet}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := affinityKeyOf(t, path, generic, fields); got != affinityKeyOf(t, path, generic, nil) {
+				t.Fatal("误用系统文本作为会话来源")
 			}
 		})
 	}

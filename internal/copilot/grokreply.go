@@ -65,7 +65,7 @@ func (c *customStream) feed(s string) string {
 		b := s[i]
 		switch {
 		case c.str:
-			if c.inKey {
+			if c.inKey && len(c.key) <= 6*len("input") { // 目标键最长是逐字符的 Unicode 转义
 				c.key = append(c.key, b)
 			}
 			switch {
@@ -223,7 +223,7 @@ func (r *responseToolRestorer) track(index int64, id string, call grokCall, add 
 			delete(r.byID, old.id)
 		}
 	}
-	if !add {
+	if !add || len(id) > maxResponseIDBytes || len(r.byIndex) >= maxResponseItems || len(r.byID) >= maxResponseItems {
 		return
 	}
 	open := &openToolCall{call: call, index: index, id: id}
@@ -328,7 +328,7 @@ func rawInt(raw json.RawMessage) (n int64, ok bool) {
 // withEventType 把事件的 event 行（若有）改为 typ，保留行尾；没有 event 行时原样返回。
 func withEventType(ev []byte, typ string) []byte {
 	var out []byte
-	for _, line := range bytes.SplitAfter(ev, []byte("\n")) {
+	for line := range bytes.SplitAfterSeq(ev, []byte("\n")) {
 		body := bytes.TrimRight(line, "\r\n")
 		if bytes.HasPrefix(body, []byte("event:")) {
 			out = append(out, "event: "...)

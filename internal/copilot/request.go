@@ -35,6 +35,8 @@ func copyResponseHeaders(dst, src http.Header) {
 		"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true,
 		"Proxy-Authorization": true, "Te": true, "Trailer": true,
 		"Transfer-Encoding": true, "Upgrade": true, "Set-Cookie": true,
+		"Clear-Site-Data": true, "Service-Worker-Allowed": true, "Refresh": true,
+		"Content-Security-Policy": true, "X-Content-Type-Options": true,
 	}
 	for _, value := range src.Values("Connection") {
 		for _, token := range strings.Split(value, ",") {
@@ -42,10 +44,14 @@ func copyResponseHeaders(dst, src http.Header) {
 		}
 	}
 	for key, values := range src {
-		if !blocked[http.CanonicalHeaderKey(key)] {
+		canonical := http.CanonicalHeaderKey(key)
+		if !blocked[canonical] && !strings.HasPrefix(canonical, "Access-Control-") {
 			dst[key] = append([]string(nil), values...)
 		}
 	}
+	// 透传上游的 Content-Type 和正文时，禁止浏览器把它作为本站页面执行。
+	dst.Set("Content-Security-Policy", "sandbox")
+	dst.Set("X-Content-Type-Options", "nosniff")
 }
 
 // generationWriteTimeout 是生成接口向客户端写响应时的写超时。每次写入（含刷新）前都会续期，
@@ -149,7 +155,7 @@ func streamResponse(ctx context.Context, cancel context.CancelFunc, w http.Respo
 	controller := http.NewResponseController(w)
 	_ = controller.Flush()
 	var tidy *itemIDTidy
-	if path == "/responses" {
+	if path == "/responses" && res.StatusCode/100 == 2 {
 		tidy = &itemIDTidy{restore: restore}
 	}
 	// send 写出一段字节并 flush；返回 false 表示客户端已不可写。

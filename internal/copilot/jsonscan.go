@@ -33,6 +33,13 @@ func eachObject(raw json.RawMessage, fn func(object []byte) bool) {
 
 // eachObjectAt 同 eachObject，并传入对象在 raw 中的位置。
 func eachObjectAt(raw []byte, fn func(object []byte, at int) bool) {
+	eachArrayValueAt(raw, func(value []byte, at int) bool {
+		return value[0] != '{' || fn(value, at)
+	})
+}
+
+// eachArrayValueAt 逐个访问数组元素，不为整个数组分配切片。
+func eachArrayValueAt(raw []byte, fn func(value []byte, at int) bool) {
 	i := arrayBody(raw)
 	if i < 0 {
 		return
@@ -46,7 +53,7 @@ func eachObjectAt(raw []byte, fn func(object []byte, at int) bool) {
 		if end <= i {
 			return // 值的位置没有前进，只可能是非法输入，停止遍历以免死循环
 		}
-		if raw[i] == '{' && !fn(raw[i:end], i) {
+		if !fn(raw[i:end], i) {
 			return
 		}
 		i = skipJSONSpace(raw, end)
@@ -260,4 +267,15 @@ func topLevelArray(body []byte, name string) (at int, value []byte) {
 		return 0, nil
 	}
 	return member.valueAt, member.value
+}
+
+// lastJSONMember 定位短 ASCII 键最后一次出现的值，保留其在原文中的位置。
+func lastJSONMember(object []byte, name string) (last jsonMember) {
+	var decoded [32]byte
+	eachJSONMember(object, func(key, value []byte, at int) {
+		if string(decodeASCIIString(key, decoded[:])) == name {
+			last.value, last.valueAt = bytes.TrimRight(value, " \t\r\n"), at
+		}
+	})
+	return last
 }

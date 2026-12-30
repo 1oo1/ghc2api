@@ -376,7 +376,7 @@ func TestGeminiToolTypesDropsFalsePropertiesFromRequired(t *testing.T) {
 }
 
 // TestGeminiToolTypesRefExpansionBudgetBoundsWork $defs 里 allOf 的分支互相引用（环）时，推断类型会按分支数的深度次方展开 $ref；
-// refExpansionBudget 限制每个节点展开的 $ref 次数，用尽后该节点保持原样（与上游 gjson 版本相比是新增的保护）。
+// refExpansionBudget 限制每个节点展开的 $ref 次数，用尽后该节点保持原样。
 // 12 个定义两两互相引用：单步 Types 与管线都应在合理时间内（< 1s）完成，结果是确定的：单步保留原始环，完整管线移除每对定义的反向引用，
 // 一个指向 {"type":"integer"} 的 $ref 照常补 type。
 func TestGeminiToolTypesRefExpansionBudgetBoundsWork(t *testing.T) {
@@ -532,5 +532,21 @@ func TestGeminiToolTypesRequiredPruningEdgeCases(t *testing.T) {
 				assertToolSchema(t, out, tc.want)
 			}
 		})
+	}
+}
+
+// 重复引用不能遮蔽后面的不同类型。缓存按工具隔离，归一化不能改写缓存。
+func TestGeminiToolTypesSharedRef(t *testing.T) {
+	many := strings.Repeat(`{"$ref":"#/$defs/x"},`, 300)
+	schema := `{"type":"object","properties":{"mixed":{"allOf":[` + many + `{"$ref":"#/$defs/y"}]},"n":{"$ref":"#/$defs/x"}},"$defs":{"x":{"type":"integer"},"y":{"type":"string"}}}`
+	body := geminiOneToolBody(schema)
+	got := geminiToolTypes([]byte(body))
+	if bytes.Contains(got, []byte(`"mixed":{"type"`)) || !bytes.Contains(got, []byte(`"n":{"type":"integer"`)) {
+		t.Fatalf("引用重复展开使 mixed 漏看了末尾的 string 分支 %.200s", got)
+	}
+	other := `{"type":"object","properties":{"p":{"$ref":"#/$defs/x"}},"$defs":{"x":{"type":"a\"b"}}}`
+	got = geminiToolTypes([]byte(geminiOneToolBody(other)))
+	if !json.Valid(got) {
+		t.Fatalf("引用的类型名应保持 JSON 转义 %s", got)
 	}
 }

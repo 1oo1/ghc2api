@@ -2,7 +2,7 @@
 
 从 magpie 的 GitHub Copilot provider 提取的独立 Go HTTP 服务：把一个或多个 GitHub Copilot 账号暴露为
 OpenAI Chat Completions / Responses 与 Anthropic Messages 兼容的接口，支持多账号选择、会话亲和、额度统计、每账号 SOCKS5 代理和 Web 控制台。
-当前实现以 magpie 上游提交 `d6f224b5` 为对照基线，会话亲和键对照 CLIProxyAPI 提交 `fb3ba1e1`，额度（Credits、Additional Budget）对照 VS Code 提交 `4603dd4b`，同步流程见 [`docs/magpie-copilot-sync.md`](docs/magpie-copilot-sync.md)。
+当前实现以 magpie 上游提交 `3c6f0fc2` 为对照基线，会话亲和键对照 CLIProxyAPI 提交 `ca3da71e`，额度（Credits、Additional Budget）对照 VS Code 提交 `19d8695c`，同步流程见 [`docs/magpie-copilot-sync.md`](docs/magpie-copilot-sync.md)。
 
 ## 快速开始
 

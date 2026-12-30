@@ -14,17 +14,36 @@ type itemIDOf struct {
 // itemIDTidy 整理转发的 Responses SSE 流中的输出项 id。
 // Copilot 上游在同一输出项的每个事件里都换一个新 id，客户端（如 Codex）按 added 的 id 开始、按 done 的 id 结束，
 // 会导致消息重复、web search 一直处于开始状态。这里把同一 output_index 的 id 统一改回 added 时的 id；
-// id 本已一致的流逐字节透传。零值可直接使用。
+// 事件完整且 id 一致的流逐字节透传。零值可直接使用。
 type itemIDTidy struct {
-	buf     []byte
-	ids     map[int64]itemIDOf    // output_index → 添加时的 id 与 type
-	restore *responseToolRestorer // 可选，与 id 统一共用一次事件切分
+	buf         []byte
+	passthrough bool
+	ends        responseEnds
+	ids         map[int64]itemIDOf    // output_index → 添加时的 id 与 type
+	restore     *responseToolRestorer // 可选，与 id 统一共用一次事件切分
 }
 
 // write 追加上游字节，返回其中已完整的事件（可能经过改写）；不完整的部分留待后续。
 func (t *itemIDTidy) write(b []byte) []byte {
+	return t.writeLimit(b, 64<<20)
+}
+
+func (t *itemIDTidy) writeLimit(b []byte, limit int) []byte {
+	if t.passthrough {
+		return b
+	}
+	// 只扫描新增字节及可能横跨两次读取的分隔符。
+	start := max(0, len(t.buf)-2)
 	t.buf = append(t.buf, b...)
-	out, rest := rewriteEvents(t.buf, t.event)
+	if len(t.buf) > limit {
+		raw := t.buf
+		*t = itemIDTidy{passthrough: true}
+		return raw
+	}
+	out, rest := rewriteFrom(t.buf, start, t.event)
+	if rest == 0 {
+		return nil
+	}
 	t.buf = append(t.buf[:0], t.buf[rest:]...)
 	return out
 }
@@ -32,7 +51,11 @@ func (t *itemIDTidy) write(b []byte) []byte {
 // rewriteEvents 把 buf 中已完整的 SSE 事件（以空行结束，行尾为 LF 或 CRLF）依次交给 rewrite，返回改写结果的拼接，
 // 以及 buf 中未处理的部分（不完整的尾部）的起点。rewrite 返回的字节会被复制，不必与 buf 分离；返回空表示丢弃该事件。
 func rewriteEvents(buf []byte, rewrite func(ev []byte) []byte) (out []byte, rest int) {
-	for i := 0; i < len(buf); i++ {
+	return rewriteFrom(buf, 0, rewrite)
+}
+
+func rewriteFrom(buf []byte, start int, rewrite func([]byte) []byte) (out []byte, rest int) {
+	for i := start; i < len(buf); i++ {
 		if buf[i] != '\n' {
 			continue
 		}
@@ -61,21 +84,34 @@ func (t *itemIDTidy) flush() []byte {
 
 // eventData 按 SSE 规则取出事件的 data 行内容，多行以 "\n" 连接。
 func eventData(ev []byte) []byte {
-	var parts [][]byte
-	for _, line := range bytes.Split(ev, []byte("\n")) {
+	var out []byte
+	seen := false
+	for line := range bytes.SplitSeq(ev, []byte("\n")) {
 		line = bytes.TrimRight(line, "\r")
 		if rest, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			parts = append(parts, bytes.TrimPrefix(rest, []byte(" ")))
+			if seen {
+				out = append(out, '\n')
+			}
+			seen = true
+			out = append(out, bytes.TrimPrefix(rest, []byte(" "))...)
 		}
 	}
-	return bytes.Join(parts, []byte("\n"))
+	return out
 }
 
 // withData 用新的 data 重建事件：第一条 data 行替换为新内容并保留其行尾，其余 data 行删除，其他行不变。
 func withData(ev, data []byte) []byte {
+	// 拼接过多行的 JSON 要先压成一行，否则后续行将丢失 data 前缀。
+	if bytes.IndexByte(data, '\n') >= 0 {
+		var compact bytes.Buffer
+		if json.Compact(&compact, data) != nil {
+			return ev
+		}
+		data = compact.Bytes()
+	}
 	var out []byte
 	replaced := false
-	for _, line := range bytes.SplitAfter(ev, []byte("\n")) {
+	for line := range bytes.SplitAfterSeq(ev, []byte("\n")) {
 		body := bytes.TrimRight(line, "\r\n")
 		if !bytes.HasPrefix(body, []byte("data:")) {
 			out = append(out, line...)
@@ -118,27 +154,53 @@ func parseItem(raw json.RawMessage) (id string, hasID bool, typ string) {
 	return id, hasID, typ
 }
 
-// event 先还原工具，再统一输出项 id。rewriteEvents 会将结果复制到输出，未改动的事件可直接返回。
+type responseFrame struct {
+	Type        json.RawMessage `json:"type"`
+	OutputIndex json.RawMessage `json:"output_index"`
+	ItemID      json.RawMessage `json:"item_id"`
+	Item        json.RawMessage `json:"item"`
+	Response    json.RawMessage `json:"response"`
+}
+
+// 补齐遗漏的结束事件后，原事件和补出的事件一起经过工具还原与 id 统一。
 func (t *itemIDTidy) event(ev []byte) []byte {
-	if t.restore != nil {
-		ev = t.restore.event(ev)
-		if len(ev) == 0 {
-			return nil
-		}
-	}
 	data := eventData(ev)
-	if len(data) == 0 || !json.Valid(data) {
+	var head responseFrame
+	if len(data) == 0 || json.Unmarshal(data, &head) != nil {
 		return ev
 	}
-	var head struct {
-		Type        json.RawMessage `json:"type"`
-		OutputIndex json.RawMessage `json:"output_index"`
-		ItemID      json.RawMessage `json:"item_id"`
-		Item        json.RawMessage `json:"item"`
-		Response    json.RawMessage `json:"response"`
+	extra, moved := t.ends.observe(ev, data, head)
+	if len(extra) == 0 {
+		return t.normalize(ev, data, head)
 	}
+	prefix, _ := rewriteEvents(extra, t.normalizeEvent)
+	if moved != nil {
+		ev, data = withData(ev, moved), moved
+	}
+	return append(prefix, t.normalize(ev, data, head)...)
+}
+
+func (t *itemIDTidy) normalizeEvent(ev []byte) []byte {
+	data := eventData(ev)
+	var head responseFrame
 	if json.Unmarshal(data, &head) != nil {
 		return ev
+	}
+	return t.normalize(ev, data, head)
+}
+
+func (t *itemIDTidy) normalize(ev, data []byte, head responseFrame) []byte {
+	if t.restore != nil {
+		next := t.restore.event(ev)
+		if len(next) == 0 {
+			return nil
+		}
+		if !bytes.Equal(next, ev) {
+			ev, data, head = next, eventData(next), responseFrame{}
+			if json.Unmarshal(data, &head) != nil {
+				return ev
+			}
+		}
 	}
 	typ, _ := rawString(head.Type)
 	index, hasIndex := rawInt(head.OutputIndex)
@@ -146,7 +208,7 @@ func (t *itemIDTidy) event(ev []byte) []byte {
 
 	switch typ {
 	case "response.output_item.added":
-		if hasItemID && itemID != "" && hasIndex {
+		if hasItemID && itemID != "" && hasIndex && len(t.ids) < maxResponseItems && len(itemID) <= maxResponseIDBytes && len(itemType) <= 256 {
 			if t.ids == nil {
 				t.ids = map[int64]itemIDOf{}
 			}

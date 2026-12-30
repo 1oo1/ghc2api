@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"strings"
 )
 
@@ -43,14 +44,24 @@ type grokCall struct {
 type grokCalls map[string]grokCall
 
 // flatName 是 namespace 里的工具发给只认平名字的模型时的名字：ns__name（Codex 给 MCP 服务的工具起名的方式）。
-// 超过 64 字节时截成前 55 字节，加 "_" 与整个 ns+"\x00"+name 的 sha256 前 4 字节的十六进制，使不同的名字不会撞到同一个结果。
+// 超过 64 字节时截成前 55 字节加摘要。超长 namespace 只散列首尾和长度，避免每个工具重复复制整段。
 func flatName(namespace, name string) string {
-	flat := namespace + "__" + name
-	if len(flat) <= 64 {
-		return flat
+	if len(namespace)+2+len(name) <= 64 {
+		return namespace + "__" + name
+	}
+	flat := namespace[:min(len(namespace), 55)] + "__" + name[:min(len(name), 55)]
+	if n := len(namespace); n > 1024 {
+		namespace = namespace[:512] + "\x00" + strconv.Itoa(n) + "\x00" + namespace[n-512:]
 	}
 	sum := sha256.Sum256([]byte(namespace + "\x00" + name))
 	return flat[:55] + "_" + hex.EncodeToString(sum[:4])
+}
+
+// 限制一次短调用能带回的名称长度，防止每个结果都展开同一份超长声明。
+func (calls grokCalls) remember(offered string, call grokCall) {
+	if call.Namespace == "" || len(call.Namespace)+len(call.Name) <= 256 {
+		calls[offered] = call
+	}
 }
 
 // offeredName 返回 namespace ns 里名为 name 的工具发给上游时的名字，以及是否改了名：ns 为空或为 functions 时保持原名，其余摊平。
@@ -82,7 +93,7 @@ func declaredCustomTools(body []byte) grokCalls {
 		if prev, seen := calls[name]; seen && prev != call {
 			call = grokCall{}
 		}
-		calls[name] = call
+		calls.remember(name, call)
 	}
 	eachObject(tools, func(raw []byte) bool {
 		var t tool
@@ -296,7 +307,7 @@ func grokNamespace(fields map[string]json.RawMessage, calls grokCalls) []json.Ra
 		custom := typ == "custom"
 		switch {
 		case renamed:
-			calls[offered] = grokCall{Namespace: space, Name: name, Custom: custom}
+			calls.remember(offered, grokCall{Namespace: space, Name: name, Custom: custom})
 		case custom:
 			calls[offered] = grokCall{Name: name, Custom: true}
 		}
@@ -412,7 +423,7 @@ func grokInputItem(item json.RawMessage, calls grokCalls) (json.RawMessage, bool
 			if renamed {
 				call.Namespace = space
 			}
-			calls[offered] = call
+			calls.remember(offered, call)
 		}
 		arguments, _ := marshalLiteral(map[string]string{"input": input})
 		fields["type"], fields["name"], fields["arguments"] = quoteJSON("function_call"), quoteJSON(offered), quoteJSON(string(arguments))
@@ -431,7 +442,7 @@ func grokInputItem(item json.RawMessage, calls grokCalls) (json.RawMessage, bool
 		if name, _ := stringValue(fields["name"]); name != "" {
 			if offered, renamed := offeredName(space, name); renamed {
 				fields["name"] = quoteJSON(offered)
-				calls[offered] = grokCall{Namespace: space, Name: name}
+				calls.remember(offered, grokCall{Namespace: space, Name: name})
 			}
 		}
 	default:

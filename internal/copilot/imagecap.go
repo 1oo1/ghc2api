@@ -181,14 +181,3 @@ func chatImageParts(message []byte, visit func(start, end int) bool) {
 		return true
 	})
 }
-
-// lastJSONMember 定位短 ASCII 键最后一次出现的值，保留其在原文中的位置。
-func lastJSONMember(object []byte, name string) (last jsonMember) {
-	var decoded [16]byte
-	eachJSONMember(object, func(key, value []byte, at int) {
-		if string(decodeASCIIString(key, decoded[:])) == name {
-			last.value, last.valueAt = bytes.TrimRight(value, " \t\r\n"), at
-		}
-	})
-	return last
-}

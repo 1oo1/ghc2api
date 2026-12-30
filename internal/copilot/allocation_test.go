@@ -45,7 +45,16 @@ func allocDelta(fn func()) uint64 {
 	return after.TotalAlloc - before.TotalAlloc
 }
 
-// TestRequestBodyArrayAllocationIsBounded 三种恶意请求体（数字数组作为 messages、作为 content、作为 Responses input）上，
+func TestAntigravityInstructionAllocation(t *testing.T) {
+	body := []byte(`{"system":{"parts":["Conversation ID:",` +
+		strings.Repeat(`"","x",{},`, allocBodyBytes/10) + `"end"]}}`)
+	r := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	if delta := allocDelta(func() { sessionKey(r, body, "/v1/messages") }); delta >= allocParseLimit {
+		t.Fatalf("系统指令逐项分配了 %d 字节，预期小于 %d", delta, allocParseLimit)
+	}
+}
+
+// TestRequestBodyArrayAllocationIsBounded 数字数组作为 messages、content、Responses input 或系统指令时，
 // 会话键、initiator 的 TotalAlloc 增量必须低于 allocParseLimit，hasVision 必须低于 allocScanLimit。
 func TestRequestBodyArrayAllocationIsBounded(t *testing.T) {
 	const chat = `{"model":"gpt-4.1","messages":[`
@@ -58,6 +67,7 @@ func TestRequestBodyArrayAllocationIsBounded(t *testing.T) {
 		{name: "content-numbers", body: allocBody(`{"model":"gpt-4.1","messages":[{"role":"user","content":[`, `]}]}`),
 			upstream: "/chat/completions"},
 		{name: "responses-input-numbers", body: allocBody(`{"model":"gpt-4.1","input":[`, `]}`), upstream: "/responses"},
+		{name: "instructions-numbers", body: allocBody(`{"instructions":["Conversation ID:",`, `]}`), upstream: "/responses"},
 	}
 	for _, tc := range bodies {
 		r := httptest.NewRequest(http.MethodPost, tc.upstream, nil)

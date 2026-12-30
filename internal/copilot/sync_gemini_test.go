@@ -190,9 +190,31 @@ func TestUpstreamSyncGeminiFreeObjectSSE(t *testing.T) {
 	}
 }
 
+func TestGeminiStreamReleasesCompleteArgumentsInOrder(t *testing.T) {
+	_, tools := geminiFreeRequest([]byte(syncGeminiChat(true, "")))
+	stream := geminiFreeStream{tools: tools, calls: make(map[geminiCallKey]*geminiStreamCall), pending: make(map[int64]int)}
+	event := func(index int, arg string) string {
+		return syncSSEEvent("\n", fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"function":{"name":"run","arguments":%q}}]}}]}`, index, arg))
+	}
+	const wire = `{"[]":"{\"x\":\"}\\\"{\"}"}`
+	const want = `{"[]":{"x":"}\"{"}}`
+	for i, r := range wire {
+		out := stream.write([]byte(event(0, string(r))))
+		if i < len(wire)-1 && len(out) != 0 {
+			t.Fatalf("参数尚未完整便发出 %s", out)
+		}
+		if i == len(wire)-1 && !strings.HasSuffix(string(out), event(0, want)) {
+			t.Fatalf("收到完整参数后未立即还原 %s", out)
+		}
+	}
+	if got := string(stream.write([]byte(event(1, wire) + "data: [DONE]\n\n"))); got != event(1, want)+"data: [DONE]\n\n" {
+		t.Fatalf("后续调用应独立还原，无需等待 finish_reason，得到 %q", got)
+	}
+}
+
 func TestUpstreamSyncGeminiSSEFallback(t *testing.T) {
 	prefix := syncSSEEvent("\n", `{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"开头"}}]}`)
-	pending := syncSSEEvent("\n", `{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"run","arguments":"{\"[]\":\"{}\"}"}}]}}]}`)
+	pending := syncSSEEvent("\n", `{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"run","arguments":"{\"[]\":\"{}\""}}]}}]}`)
 	finish := syncSSEEvent("\n", `{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`) + syncSSEEvent("\n", "[DONE]")
 	bigCall := syncSSEEvent("\n", fmt.Sprintf(`{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":%q}}]}}]}`, strings.Repeat(" ", 256<<10)))
 	for _, tc := range []struct{ name, tail string }{
@@ -237,7 +259,7 @@ func TestUpstreamSyncGeminiSSEFallback(t *testing.T) {
 			}
 			synctest.Wait()
 			if got := recorder.bodyString(); got != prefix {
-				t.Errorf("需要改写的事件应等待 choice 完成，得到 %q", got)
+				t.Errorf("需要改写的事件应等待参数完整，得到 %q", got)
 			}
 			time.Sleep(3*time.Second + time.Millisecond)
 			synctest.Wait()
@@ -262,7 +284,7 @@ func TestUpstreamSyncGeminiSSEReview(t *testing.T) {
 	finish := func(reason string) string {
 		return syncSSEEvent("\n", fmt.Sprintf(`{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":%q}]}`, reason)) + syncSSEEvent("\n", "[DONE]")
 	}
-	const args = `,"arguments":"{\"[]\":\"{}\"}"`
+	const args = `,"arguments":"{\"[]\":\"{}\""`
 	assertPassthrough := func(t *testing.T, wire string) {
 		t.Helper()
 		service := syncGeminiSSEService(t, io.NopCloser(strings.NewReader(wire)), len(wire))
@@ -332,4 +354,19 @@ func TestUpstreamSyncGeminiSSEReview(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestGeminiStreamReusedToolIndexes(t *testing.T) {
+	event := func(choice, index int, id, name, arg string) string {
+		return syncSSEEvent("\n", fmt.Sprintf(`{"object":"chat.completion.chunk","choices":[{"index":%d,"delta":{"tool_calls":[{"index":%d,"id":%q,"function":{"name":%q,"arguments":%q}}]}}]}`, choice, index, id, name, arg))
+	}
+	const wire = `{"[]":"{}"}`
+	const want = `{"[]":{}}`
+	in := event(0, 0, "a", "run", wire) + event(0, 0, "b", "run", `{"[]":"`) + event(0, 0, "", "", "{}\"}") + event(0, 1, "c", "other", "{}") + event(1, 0, "d", "other", "{}")
+	expected := event(0, 0, "a", "run", want) + event(0, 1, "b", "run", "") + event(0, 1, "", "", want) + event(0, 2, "c", "other", "{}") + event(1, 0, "d", "other", "{}")
+	s := syncGeminiSSEService(t, io.NopCloser(iotest.OneByteReader(strings.NewReader(in))), len(in))
+	w := testRequest(s, "POST", "/v1/chat/completions", syncGeminiChat(true, ""))
+	if w.Body.String() != expected {
+		t.Fatal(w.Body.String())
+	}
 }

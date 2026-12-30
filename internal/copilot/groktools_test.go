@@ -1438,3 +1438,43 @@ func TestObjectRootRefBudgetCoversNormalSchemas(t *testing.T) {
 		})
 	}
 }
+
+func TestGrokRefDoesNotMutateSharedProperties(t *testing.T) {
+	ps := parseSchema(t, `{"anyOf":[{"$ref":"#/$defs/x"}],"$defs":{"x":{"properties":{"a":{"type":"string"}},"allOf":[{"properties":{"b":{"type":"integer"}}}]}}}`)
+	objectRoot(ps)
+	raw, _ := json.Marshal(ps)
+	assertJSONAt(t, raw, "properties.b.type", `"integer"`)
+	assertNoJSONAt(t, raw, "$defs.x.properties.b")
+}
+
+func TestGrokRepeatedRefDoesNotHideLaterBranch(t *testing.T) {
+	ps := parseSchema(t, `{"anyOf":[`+strings.Repeat(`{"$ref":"#/$defs/a"},`, 300)+`{"$ref":"#/$defs/b"}],"$defs":{"a":{"properties":{"a":{}},"required":["a"]},"b":{"properties":{"b":{}}}}}`)
+	objectRoot(ps)
+	raw, _ := json.Marshal(ps)
+	assertJSONAt(t, raw, "properties.b", `{}`)
+	assertNoJSONAt(t, raw, "required")
+}
+
+func TestGrokOversizedNamespace(t *testing.T) {
+	for _, n := range []int{253, 254, 2000} {
+		ns := strings.Repeat("n", n)
+		body := fmt.Sprintf(`{"tools":[{"type":"namespace","name":%q,"tools":[{"name":"run","type":"custom"}]}]}`, ns)
+		out, calls := grokRequest([]byte(body))
+		flat := flatName(ns, "run")
+		if n > 1024 {
+			sample := ns[:512] + "\x002000\x00" + ns[n-512:]
+			sum := sha256.Sum256([]byte(sample + "\x00run"))
+			if want := ns[:55] + "_" + hex.EncodeToString(sum[:4]); flat != want {
+				t.Errorf("超长 namespace 摘要 = %q, want %q", flat, want)
+			}
+		}
+		if syncJSONString(syncJSONAt(string(out), "tools", 0, "name")) != flat {
+			t.Fatalf("未使用摊平名 %s", out)
+		}
+		for _, declared := range []grokCalls{calls, declaredCustomTools([]byte(body))} {
+			if _, ok := declared[flat]; ok != (n+3 <= 256) {
+				t.Errorf("namespace 长度 %d，登记还原=%v", n, ok)
+			}
+		}
+	}
+}

@@ -8,7 +8,7 @@
 并按「同步 VS Code 的 Credits 与 Additional Budget」核对 [VS Code](https://github.com/microsoft/vscode)
 的额度解析与展示，三者的基线分别记录。
 
-当前实现对照 magpie 提交 `d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`（2026-12-22）。
+当前实现对照 magpie 提交 `3c6f0fc239ba54f9781af7a1476802aabe4d2623`（2026-12-30）。
 完成后续同步并通过验证时，应将本文和 README 中记录的基线更新为实际核对的上游提交。
 
 ## 已删除的 Auto
@@ -55,7 +55,7 @@ git -C .local/magpie log -1 --format='%H %cs %s'
 从上次同步记录的提交开始查看相关差异。首次核对可用本文开头的基线：
 
 ```sh
-BASE=d6f224b544d2d48613c9e9dcd8c6a7697589e0ce
+BASE=3c6f0fc239ba54f9781af7a1476802aabe4d2623
 git -C .local/magpie diff --name-status "${BASE}..HEAD"
 git -C .local/magpie diff "${BASE}..HEAD" -- \
   internal/provider/account.go \
@@ -100,27 +100,34 @@ git -C .local/magpie log --oneline --all --regexp-ignore-case --grep='copilot'
 | `internal/copilot/models.go` | `internal/provider/account.go` 的 `copilotModels` 及相关模型数据和测试（不含 Auto 相关部分）。展示规则同步 #4343（picker 启用的 `Experimental` 模型可见）；同步 767029501 的 `GET /models` 使用 API 版本 `2026-08-01`（上游 `copilotModelsVersion`，本项目 `modelsAPIVersion`，见 `upstream.md`「请求身份」）；不同步图片模型（`Draws`，本项目不提供 `/images`）、把 `max_prompt_tokens` 当窗口与按 `billing.token_prices` 计算窗口/价格（`copilotTokenPrices.apply`，模型元数据原样透传，由客户端自行解读） |
 | `internal/copilot/models.go`、`quota.go` | 254f46de8 的 `copilotModels` 与 `copilotEntitlement.tier` 按 `billing.restricted_to` 过滤模型。套餐取自账号验证响应与后续额度刷新，展示、选号、手动指定模型及接受条款共用这项限制。上游回归覆盖 Opus 在 Pro 与 Pro+ 账号上同为 `policy.state=enabled`、实际可用性不同的情况。 |
 | `internal/copilot/service.go`、`request.go`、`itemids.go`、`outputreplay.go` | provider 请求签名与 `internal/gateway/` 的转发、协议和流式行为（含 `itemids.go` 的 Responses 项 id 统一、`outputreplay.go` 对应 `codex_backend.go` 的 `forVendor` 中去掉 output token replay 的部分） |
+| `internal/copilot/responsesend.go`、`itemids.go`、`grokreply.go` | de7ea871b、946c00295 的 `unended.go`。仅成功结束的 Responses 流按已知完整内容补项，或为仅在汇总中出现的整类消息和调用补事件。先补全，再还原工具，最后统一 ID。参照 63d9fb8a2、b61e46fde、87916b5a4，增量扫描事件边界，限制缓冲和跟踪表。本项目超限时保留原始数据，未以空行结束的尾部维持透传。 |
+| `internal/copilot/request.go` | b9870c272 的 `passHead`。过滤上游的浏览器站点控制头，对透传的正文设置 `sandbox` 和 `nosniff`。管理控制台使用自己的响应头。 |
 | `internal/copilot/chatchunk.go` | 8229ebf13 的 Chat SSE 修复。只补成功流中缺少的 `object`，兼容跨多行的 JSON，保留其他字段、换行与未完成的尾行。 |
-| `internal/copilot/sampling.go`、`models.go` | 097e21d0c、a99e5c9ae、57fd9d51e、adb5bcf77。核对 `reasoning_sampling.go` 和 `gateway.go` 的 `bodyEffort`、`refusedSampling`。按模型推理状态处理采样参数，收到明确拒绝时逐项移除后在同账号重试，成功后才记忆。支持 `none` 的信息取自 Copilot 模型列表。 |
+| `internal/copilot/sampling.go`、`models.go` | 097e21d0c、a99e5c9ae、57fd9d51e、adb5bcf77、3550dafb7、3b4290717。核对 `reasoning_sampling.go`、`only_sampling.go` 和 `gateway.go` 的 `bodyEffort`、`refusedSampling`。按模型推理状态处理采样参数，收到明确拒绝时逐项移除后在同账号重试，支持五个采样参数和明确指定唯一取值的拒绝。仅在模型已列出且重试成功时记忆，固定值另按接口和思考状态隔离。支持 `none` 的信息取自 Copilot 模型列表。 |
 | `internal/copilot/brokenimage.go` | a63510071 的 `broken_image.go` 和 `image_input.go`。对三种协议中的截断内联图片发送文字提示。GIF 按块跳过图像数据，无需解码像素。7a1c5d51c 让 Responses 的 `input_image` 也能识别对象形式的 `image_url.url`。本服务只将新读法用于截断图片检查，完整图片保留原文。 |
+| `internal/copilot/callids.go` | d736a3250 将上游明确拒绝长调用 ID 后的重试扩展到 Chat 和 Messages。沿用 Responses 的 64 字节上限和摘要算法，保留调用与结果的配对。 |
 | `internal/copilot/inputitemids.go` | `internal/gateway/codex_backend.go` 的 `plainItemIDs`（含 `itemIDCap`、`boundItemID`、`idOptional`、`itemKindPrefix`、`openaiItemPrefix`），在 `service.go` 的 `handleGeneration` 中于 `withoutOutputReplay` 之后调用。f88664839 把超长 `call_id` 的绑定扩展到 Copilot，c589e2785 清理 Codex 的 `other` 历史项。两项在生成请求入口处理。`callItemIDs` 的 `fc_` → `tsc_`/`ctc_` 仍是 ChatGPT 后端规则 |
-| `internal/copilot/geminitools.go`、`geminishapes.go`、`geminirefs.go`、`geminitypes.go`、`jsontree.go` | `internal/gateway/copilot_gemini_required.go` 的 `copilotGeminiToolsFit`、`copilot_gemini_shapes.go` 的 `copilotGeminiToolShapes`、`gemini_schema.go` 的 `geminiTypes`（`keepUnions` 固定为 true，即非根联合节点不补 `type`）与 `geminiSchemaShapes`、`geminiNamed`，以及 `kimi_schema.go` 的类型推断辅助函数（`schemaTypes`、`keywordType`、`valuesType` 等），调用顺序同 `gateway.go`（先 ToolsFit、再 ToolShapes、解除不可终止的本地引用环后执行 geminiTypes）。c4bafbbe0、399c9a029 对应 `ref_loops.go` 及其工作量限制，a9c6dd773 对应 Gemini 模型名与 `type` 数组的规范化。bd2b42c85 修复 `mergeUnion`，保留同级 `properties` 和 `required`，并入分支字段及公共必填项。差异与已知缺口见下文「Gemini 工具 schema」；Grok 部分见下一行 |
-| `internal/copilot/groktools.go`、`grokschema.go`、`grokreply.go` | `internal/gateway/copilot_gemini_schema.go` 的 `copilotGrokFlat`、`grok_integral.go` 的 `grokModel`、`gateway.go` 中 Copilot Grok 有自定义工具时翻译的分支；`internal/provider/grok.go` 的 `GrokFlatBody`、`grokFlat`、`flatCall`、`FlatName`、`liteNamespace`、`ObjectRoot`（含 `objectRootIn`、`nestedUnion`、`appendDistinct`、`grokRef`）；`internal/gateway/responses.go` 的 `customSchema`、`customDescription`、`customInput`、`callTo`、`itemPrefix`，工具提供、历史项转换与流式事件发出；`custom_tool.go` 的 `customStream`；`grok_namespace.go` 的 `namespacedIn`、`nsTidy`。magpie 有翻译层，自定义工具当 function、namespace 摊平、根联合合并后，模型的调用在翻译层还原；本项目没有翻译层，改为请求改写（`grokRequest`）加回复还原（`responseToolRestorer`，SSE 与 JSON，先于 `itemids.go` 的 id 统一）。不同步 tool search（`tool_search_call`）与 `additional_tools` 中的工具、「自定义工具被拒后再学习」的机制（本项目对 Copilot 的 Grok 固定改写） |
+| `internal/copilot/geminitools.go`、`geminishapes.go`、`geminirefs.go`、`geminitypes.go`、`jsontree.go` | `internal/gateway/copilot_gemini_required.go` 的 `copilotGeminiToolsFit`、`copilot_gemini_shapes.go` 的 `copilotGeminiToolShapes`、`gemini_schema.go` 的 `geminiTypes`（`keepUnions` 固定为 true，即非根联合节点不补 `type`）与 `geminiSchemaShapes`、`geminiNamed`，以及 `schema_types.go` 的引用索引、类型推断和工作量上限（0642255d6），调用顺序同 `gateway.go`（先 ToolsFit、再 ToolShapes、解除不可终止的本地引用环后执行 geminiTypes）。c4bafbbe0、399c9a029 对应 `ref_loops.go` 及其工作量限制，a9c6dd773 对应 Gemini 模型名与 `type` 数组的规范化。bd2b42c85 修复 `mergeUnion`，保留同级 `properties` 和 `required`，并入分支字段及公共必填项。差异与已知缺口见下文「Gemini 工具 schema」；Grok 部分见下一行 |
+| `internal/copilot/groktools.go`、`grokschema.go`、`grokreply.go`、`schemawork.go` | 0642255d6、49e6c2295 处理联合引用、定义复用、合并开销和超长名称。`internal/gateway/copilot_gemini_schema.go` 的 `copilotGrokFlat`、`grok_integral.go` 的 `grokModel`、`gateway.go` 中 Copilot Grok 有自定义工具时翻译的分支；`internal/provider/grok.go` 的 `GrokFlatBody`、`grokFlat`、`flatCall`、`FlatName`、`liteNamespace`、`ObjectRoot`（含 `objectRootIn`、`nestedUnion`、`appendDistinct`、`grokRef`）；`internal/gateway/responses.go` 的 `customSchema`、`customDescription`、`customInput`、`callTo`、`itemPrefix`，工具提供、历史项转换与流式事件发出；`custom_tool.go` 的 `customStream`；`grok_namespace.go` 的 `namespacedIn`、`nsTidy`。magpie 有翻译层，自定义工具当 function、namespace 摊平、根联合合并后，模型的调用在翻译层还原；本项目没有翻译层，改为请求改写（`grokRequest`）加回复还原（`responseToolRestorer`，SSE 与 JSON，先于 `itemids.go` 的 id 统一）。不同步 tool search（`tool_search_call`）与 `additional_tools` 中的工具、「自定义工具被拒后再学习」的机制（本项目对 Copilot 的 Grok 固定改写） |
 | `internal/copilot/groktools.go`、`grokreply.go`、`itemids.go` | b4269236c 的 `customsIn`、`nsTidy` 和 `customInput`。所有 Responses 模型都按本轮自定义工具声明还原函数回复。非 Grok 保留工具请求原文，摊平后与其他声明冲突的名称跳过。SSE 额外支持同一调用只有部分事件提供索引。参照 f165e7fd7，工具还原与项 id 统一共用事件缓冲。 |
 | `internal/copilot/errorecho.go` | 55e49a754、e2ed83b1c 的 `provider.Unechoed`。模型、采样、图片上限和 GitHub 退避读取解码后的错误消息。失效输入项还支持纯文本和 JSON 中的独立回显字段。只过滤判定依据，保留原始错误回复。 |
 | `internal/copilot/imagecap.go` | `internal/gateway/image_cap.go`（afd2df09b）从明确的 400 学习 Copilot Gemini 的账号、模型图片上限，并裁剪历史图后重试。1ee1a87b5 优先替换重复副本，仍超限时按最后一次出现的位置裁剪整组。适配范围是本项目的 `/chat/completions`。 |
 | `internal/copilot/pool.go`（`peekGeneration`、`chooseFor`）、`pool_models.go`、`models.go` 的 `modelAvailability` | `internal/provider/copilot_pool.go`（b9a1b4aa1）：只同步生成请求按模型过滤账号（只发往有该模型的账号）；模型列表不取并集（`/models` 逐个尝试、首个成功即返回，见 `pool.md`「模型列表」）。只借用语义，实现按本项目结构；不同步 24h 节流与桌面账号管理 |
 | `internal/copilot/githubbackoff.go` | ffaf9edf8。GitHub 对账号 OAuth 请求明确返回条款或限流拒绝时，session 交换和额度查询共享该账号的内存退避，详见 `upstream.md`。普通凭证错误继续按现有账号冷却规则处理 |
-| `internal/copilot/geminifree.go`、`geminifree_sse.go` | 99ce20190、42587d8ed 的 `geminiFreeObjects`、`freeArgs` 和 Chat 流还原。只改原始 Chat function schema 中自由的嵌套对象与无类型约束的嵌套值，并双向转换此次工具参数及后续回放，详见 `http-api.md` |
+| `internal/copilot/geminifree.go`、`geminifree_sse.go` | 99ce20190、42587d8ed、5f55c656e、221a6de72 的 `geminiFreeObjects`、`freeArgs` 和 Chat 流还原。只改原始 Chat function schema 中自由的嵌套对象与无类型约束的嵌套值，并双向转换此次工具参数及后续回放。增量组装完成即还原，同一 choice 下带新 ID 和函数名的调用复用索引时另行编号。详见 `http-api.md` |
 
 只同步本服务已经支持的功能。magpie 的多账号管理、桌面 UI、agent 集成等不属于本项目的
 provider 代理范围；不要整文件复制，也不要为追求代码结构一致而引入这些依赖。
 
 ### 已核对但不同步的上游提交
 
+- 93caa870d 在锁内读取待接受的条款。本项目的 `acceptTerms` 已持有 `modelsMu`。8c1385da3 处理 GIF 的内存消耗，本项目已经按块检查图片。b3f31af25 的签名字段读取、e8c67c074 的错误回显过滤沿用本地的字节扫描实现。
+- 34c3f162d 为 magpie 之前会丢弃的延迟命名工具调用暂存首片。本项目已有的 Chat 透传路径保留未命名片段。362433e6f 依赖识别其他来源的密封推理，本项目没有这份来源信息，继续只按明确的失效项错误重试。
+- fb51d478c 调整 Codex 的模型选项。a167ad0ad、5cac0c5b2 涉及 magpie 的登录状态排序和额度调度。保留本项目的模型字段透传、账号冷却和额度刷新规则。
+
 - 45ce9bcf9、fcee9fa8b、6ec4298a8 只对从 Gemini Interactions 协议进入的请求启用 Copilot `/interactions` 和对应轮次判断。本项目继续透传模型的 `supported_endpoints`，只接受 Chat、Responses、Messages。c46f6a73d、0b8999c8f 的 Chat 自定义工具和错发至 Chat 的 Responses 请求需要协议翻译。
 - b95977742、53fb3613d 涉及续期失败提示和账号代理。这里普通 429 或 5xx 已按状态码计数，不会直接标记登录失效。session、模型与额度请求均使用账号自己的客户端。
-- e7a81c693 的推理文本回放排除了 Copilot。1fb7b5db4 对未完成自定义工具的处理针对翻译器生成的结束事件，本服务只还原上游实际发出的事件。
+- e7a81c693 的推理文本回放排除了 Copilot。1fb7b5db4 对未完成自定义工具的处理针对翻译器生成的结束事件，本服务按 `unended.go` 的完整性条件处理直接转发的 Responses 流。
 - 640437d64 的分组重试与暂时拦截不替代本项目按账号隐藏被拒模型的规则。15fbb6186 的错误正文脱敏针对配置了 `Provider.Key` 的渠道，magpie 的 Copilot 账号通过 session 签名，没有配置该字段。
 - 064a6643e 调整 magpie 的 402 重试间隔。本项目已有按额度重置时间冷却账号的规则，取不到重置时间时按 `account_cooldown` 处理，详见 `pool.md`。3d47e7a12 的桌面账号提示和固定账号逻辑也不适用。
 - `copilotTemperature` 还参考 magpie 外部模型目录中的温度能力。本项目保持独立，只用 Copilot 返回的能力与明确拒绝，不引入 models.dev 依赖。
@@ -147,10 +154,8 @@ provider 代理范围；不要整文件复制，也不要为追求代码结构�
 - `ref_loops.go` 对应本地 `geminirefs.go`。用节点位置和本地引用索引确定需解除的环，同一请求共享查找预算，按原始成员顺序处理。保留被其他指针引用的子树，显式 `nullable:false` 与类型归一化保持一致。
 - 先校验请求体是合法 JSON，非法时返回原切片。
 - Shapes 重编码 `tools` 数组时不转义 HTML（上游的 `json.Marshal` 会转义）。
-- `$defs` 等映射按键排序处理：上游按 Go map 随机序，联合分支的 `$ref` 可能读到已被改写的 `$defs` 项，结果不确定。
-- 联合分支比较 `type` 用 `reflect.DeepEqual`：上游 `!=` 在两个 `type` 都是数组时 panic。
-- 类型推断展开 `$ref` 最多 256 次（`refExpansionBudget`）：上游对 `allOf` 互相引用的环会指数展开。
-- Shapes 每处 schema 最多写入 256 份 `$ref` 内联拷贝（`derefBudget`，只按写进输出的拷贝数扣，用尽后按解析不了的 `$ref` 处理）：上游无上限，大 `$defs` 被很多联合引用时输出线性放大。目标的序列化按 `$ref` 缓存。
+- 与上游一致，`$defs` 等映射按键排序，联合分支比较 `type` 时支持数组。Shapes 和 Types 的工作量分别在整个工具列表内累计，额度按本项目的 `tools` 长度计算。形状改写超限时整步回退，避免发送仅合并了部分分支的 schema。
+- Types 共用本地引用索引，同一目标按递归深度缓存类型集合。每个节点另限新展开 256 次引用（`refExpansionBudget`）。Shapes 每处 schema 最多写入 256 份引用拷贝（`derefBudget`）。丢弃的拷贝不占写入次数，但占用工作量。
 - 三处 schema 位置统一为 `function.parameters`、`parameters`、`input_schema`：上游 Shapes 在有 `function` 时只看其下的 `parameters`/`input_schema`，没有时才看工具自身的。
 - Types 把节点补成 `object` 且它是裸 object（无 `properties`，也无 `$ref`/`allOf`/`anyOf`/`oneOf`）时一并补 `properties:{}`：Copilot 对无 `properties` 的 object 返回 400，而 Shapes 先于 Types 运行。
 - Types 去掉值为 `false` 的属性时同步去掉同级 `required` 里的该名字，删空则去掉键：否则留下 Fit 要避免的 400 条件。
@@ -165,9 +170,11 @@ provider 代理范围；不要整文件复制，也不要为追求代码结构�
 ## 同步 CLIProxyAPI 会话亲和键
 
 本项目会话键（`sessionKey`，见 `session-affinity.md`）的会话 ID 来源与优先级参照 cpa。
-核对至 `fb3ba1e15de80ffc2465c635ce82f8e4fe70fe0d`（2026-12-21）。上游优化了派生会话 ID 的内存使用，并调整了插件的会话绑定。显式会话 ID 的来源、优先级与规范化规则保持不变。
+核对至 `ca3da71e2d62c4a08c41539b24cbb854a0c85db5`（2026-12-30）。本轮新增 Antigravity 的系统指令和对话标签来源，原有显式 ID 的规范化规则保持不变。
 
 b90c5a587 新增 Antigravity 的 `labels.cascade_id`，99bc00014 将它移到通用会话字段的首位。该值优先于 `session_id`，使用相同的 `session:` 前缀。Antigravity 的原生请求包装、父子 cascade 和执行 ID 别名属于 cpa 的绑定逻辑。
+
+a78e23ba2 新增 `labels.conversation_id`，优先于 `conversation_id`。同时支持从顶层系统指令中提取 Antigravity CLI 的会话 UUID，包括 Responses 的 `instructions` 和 Messages 的 `system`。仅当目录与 UUID 匹配、请求体无有效 session 字段时，系统指令才优先于通用请求头。匹配规则见 `session-affinity.md`。
 
 首次获取与更新方式同 magpie，克隆到 `.local/cpa`：
 
@@ -184,10 +191,12 @@ git -C .local/cpa log -1 --format='%H %cs %s'
 核对差异：
 
 ```sh
-CPA_BASE=fb3ba1e15de80ffc2465c635ce82f8e4fe70fe0d
+CPA_BASE=ca3da71e2d62c4a08c41539b24cbb854a0c85db5
 git -C .local/cpa diff "${CPA_BASE}..HEAD" -- \
   sdk/cliproxy/session/info.go \
   sdk/cliproxy/session/identity.go \
+  sdk/cliproxy/session/antigravity_identity.go \
+  sdk/cliproxy/session/antigravity_identity_test.go \
   sdk/cliproxy/session/info_test.go \
   sdk/cliproxy/auth/selector.go \
   internal/config/config_types.go \
@@ -211,12 +220,12 @@ git -C .local/cpa grep -n -i -E \
   Codex reasoning 回放缓存的键，不是账号亲和键；本项目没有 reasoning 回放，只在其新增客户端会话
   请求头时参考。
 
-本项目的对应实现是 `internal/copilot/affinity_key.go`（`sessionSignal` 及其来源表），测试在
+本项目的对应实现是 `internal/copilot/affinity_key.go`（`sessionSignal` 及其来源表）和 `affinity_antigravity.go`（系统指令匹配），测试在
 `affinity_key_test.go`。同步内容与刻意不同步的部分：
 
 | cpa 行为 | 本项目 |
 | --- | --- |
-| 显式会话 ID 的来源、顺序与前缀（`claude:`、`codex:`、`header:`、`affinity:`、`slot:`、`pck:` 等） | 同步，前缀与 cpa 一致 |
+| 显式会话 ID 的来源、顺序与前缀（`claude:`、`codex:`、`agy:`、`header:`、`affinity:`、`slot:`、`pck:` 等） | 同步，前缀与 cpa 一致 |
 | （cpa 无此来源） | 不使用 `X-Agent-Task-Id`、`X-Request-Id` 作为会话来源：VS Code Copilot（BYOK）把二者设为每轮用户消息都不同的 ID，会使每轮会话键都不同、亲和无法命中；同步 cpa 时不要加回 |
 | `NormalizeExplicitID`：拒绝控制字符，裁剪空白，限 256 字节 | 同步 |
 | 父会话、子代理、fork 识别与绑定继承 | 不同步。本项目绑定表是扁平的；Codex 取 `Session-Id` 优先于 `Thread-Id`，Claude Code 子代理与主会话共用会话 ID，因此子代理自然落到主会话账号 |
@@ -234,7 +243,7 @@ cpa 新增或调整会话来源（请求头、请求体字段、优先级、规�
 本项目额度（`quota-stats.md`）的主额度窗口（Credits / Premium requests / Chat messages）、
 Additional Budget 窗口，以及生成响应头的额度快照合并，语义参照 VS Code（Copilot 扩展已并入
 `microsoft/vscode` 仓库的 `extensions/copilot/`）。对应的初次同步是本项目提交 `571ca90`。
-核对至 `4603dd4b2538154134f7e77039699946c6879590`（2026-12-22）。上游新增套餐模拟、无可用套餐状态和额度跟踪标识的读取接口。Credits、Additional Budget 的计算和生成响应头的合并规则保持不变。
+核对至 `19d8695c7850ce9de247e151530a3effdb22649f`（2026-12-30）。本轮核对了工作台、Copilot 扩展和状态面板。Credits、Additional Budget 的计算和生成响应头的合并规则保持不变。
 
 VS Code 仓库很大，用浅克隆放到 `.local/vscode-src`：
 
@@ -250,7 +259,7 @@ git -C .local/vscode-src log -1 --format='%H %cs %s'
 浅克隆没有提交历史，`log` 不能列出区间内的提交；把基线也按提交号浅取下来，再比较两棵树：
 
 ```sh
-VSCODE_BASE=4603dd4b2538154134f7e77039699946c6879590
+VSCODE_BASE=19d8695c7850ce9de247e151530a3effdb22649f
 git -C .local/vscode-src fetch --depth=1 origin "${VSCODE_BASE}"
 git -C .local/vscode-src diff "${VSCODE_BASE}" HEAD -- \
   extensions/copilot/src/platform/chat/common/chatQuotaServiceImpl.ts \

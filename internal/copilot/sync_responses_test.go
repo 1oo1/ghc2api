@@ -181,3 +181,98 @@ func TestUpstreamSyncResponsesPassThrough(t *testing.T) {
 		})
 	}
 }
+
+func TestLongCallIDRetry(t *testing.T) {
+	const refusal = `{"error":{"message":"Invalid 'input[312].call_id': string too long. Expected a string with maximum length 64, but got a string with length 88 instead."}}`
+	long := strings.Repeat("a", 88)
+	short := fmt.Sprintf("%x", sha256.Sum256([]byte(long)))
+	for _, tc := range []struct{ path, messages string }{
+		{"/v1/messages", `[{"role":"assistant","content":[{"type":"tool_use","id":"LONG"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"LONG"}]}]`},
+		{"/chat/completions", `[{"role":"assistant","tool_calls":[{"id":"LONG"},{"id":"ok"}]},{"role":"tool","tool_call_id":"LONG"}]`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			body := `{"model":"gpt-4.1","metadata":{"id":"` + long + `"},"messages":` + tc.messages + `}`
+			req, want := strings.ReplaceAll(body, "LONG", long), strings.ReplaceAll(body, "LONG", short)
+			var sent []string
+			s := samplingService(t, func(w http.ResponseWriter, body string) {
+				sent = append(sent, body)
+				if len(sent) == 1 {
+					w.WriteHeader(422)
+					io.WriteString(w, refusal)
+				}
+			})
+			for range 2 {
+				if w := testRequest(s, "POST", tc.path, req); w.Code != 200 {
+					t.Fatalf("重试失败 %d %s", w.Code, w.Body)
+				}
+			}
+			other := strings.Replace(req, "gpt-4.1", "claude-4", 1)
+			testRequest(s, "POST", tc.path, other)
+			if len(sent) != 4 || sent[0] != req || sent[1] != want || sent[2] != want || sent[3] != other {
+				t.Errorf("调用和结果应配对，仅在成功后记住限制 %v", sent)
+			}
+			for _, msg := range []string{refusal, `{"error":{"message":"invalid request body; request payload: {\"id\":\"Invalid 'input[0].call_id': Expected a string with maximum length 64\"}"}}`} {
+				sent = nil
+				s := samplingService(t, func(w http.ResponseWriter, body string) {
+					sent = append(sent, body)
+					w.WriteHeader(400)
+					io.WriteString(w, msg)
+				})
+				for range 2 {
+					w := testRequest(s, "POST", tc.path, req)
+					if w.Code != 400 || w.Body.String() != msg {
+						t.Fatalf("错误未原样透传 %s", w.Body)
+					}
+				}
+				if msg == refusal && (len(sent) != 4 || sent[2] != req) || msg != refusal && len(sent) != 2 {
+					t.Fatalf("不应重试回显或记忆失败 %v", sent)
+				}
+			}
+		})
+	}
+}
+
+func TestCallIDsLearnedAfterImageRetry(t *testing.T) {
+	long := strings.Repeat("x", 88)
+	body := strings.Replace(imageCapChat(imageCapModel, 11, 1), `"content":"seen 0"`, `"tool_calls":[{"id":"`+long+`"}]`, 1)
+	var sent []string
+	s := syncService(t, func(w http.ResponseWriter, _ *http.Request, body string) {
+		sent = append(sent, body)
+		switch {
+		case strings.Contains(body, long):
+			w.WriteHeader(400)
+			io.WriteString(w, `{"error":{"message":"Invalid 'input[1].call_id': Expected a string with maximum length 64"}}`)
+		case strings.Count(body, imageCapURLPrefix) > 10:
+			w.WriteHeader(400)
+			io.WriteString(w, imageCap400)
+		default:
+			io.WriteString(w, imageCapOK)
+		}
+	})
+	for range 2 {
+		if w := testRequest(s, "POST", imageCapUpstream, body); w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+	}
+	if len(sent) != 4 || sent[2] != sent[3] {
+		t.Fatalf("成功后应同时记住图片和调用 ID 的限制，实际发送 %d 次", len(sent))
+	}
+}
+
+func TestGenerationUpstreamBrowserHeaders(t *testing.T) {
+	for _, code := range []int{200, 400, 500} {
+		s := syncService(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
+			for _, key := range []string{"Set-Cookie", "Clear-Site-Data", "Service-Worker-Allowed", "Refresh", "Access-Control-Allow-Origin", "Access-Control-Expose-Headers", "Content-Security-Policy", "X-Content-Type-Options"} {
+				w.Header().Set(key, "unsafe")
+			}
+			w.Header().Set("X-Request-Id", "keep")
+			w.WriteHeader(code)
+			io.WriteString(w, `{"message":"hello"}`)
+		})
+		w := testRequest(s, "POST", "/responses", `{"model":"gpt-4.1"}`)
+		h := w.Header()
+		if h.Get("Content-Security-Policy") != "sandbox" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("X-Request-Id") != "keep" || strings.Contains(fmt.Sprint(h), "unsafe") || w.Code != code || w.Body.String() != `{"message":"hello"}` {
+			t.Errorf("status=%d headers=%v body=%s", w.Code, h, w.Body)
+		}
+	}
+}

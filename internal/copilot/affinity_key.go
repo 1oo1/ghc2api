@@ -27,11 +27,10 @@ type sessionSource struct {
 	names  []string
 }
 
-// headerSessionSources 是 Claude Code 与 Codex 之后的通用请求头来源，按优先级排列。
+// headerSessionSources 是 Claude Code、Codex 与 Antigravity 之后的通用请求头来源，按优先级排列。
 // 刻意不含 X-Agent-Task-Id、X-Request-Id：VS Code Copilot（BYOK）把二者设为每轮用户消息都不同的 ID，
 // 优先级又高于请求体信号与内容兜底，会拆散亲和（见 docs/session-affinity.md「会话键」）。
 var headerSessionSources = []sessionSource{
-	{"agy:", []string{"X-Http-Session-Id"}},       // Antigravity CLI
 	{"header:", []string{"X-Session-ID"}},         // 通用
 	{"affinity:", []string{"X-Session-Affinity"}}, // OpenCode
 	{"slot:", []string{"X-Slot-Session-Id"}},      // pi
@@ -41,15 +40,18 @@ var headerSessionSources = []sessionSource{
 	{"clientreq:", []string{"X-Client-Request-Id"}},
 }
 
-// bodySessionSources 是请求体中的来源，排在所有请求头来源之后，按优先级排列。
+// 显式 session 字段同时用于判断是否应跳过 Antigravity 系统指令。
+var bodySessionIDs = sessionSource{"session:", []string{
+	"labels.cascade_id",
+	"session_id", "sessionId", "sessionID", "child_session_id", "childSessionId",
+	"metadata.session_id", "metadata.sessionId", "metadata.sessionID", "metadata.child_session_id",
+	"extra_body.session_id", "extra_body.sessionId", "extra_body.sessionID",
+}}
+
+// bodySessionSources 是通用请求头之后的请求体来源，按优先级排列。
 var bodySessionSources = []sessionSource{
 	{"thread:", []string{"thread_id", "threadId", "metadata.thread_id"}},
-	{"session:", []string{
-		"labels.cascade_id",
-		"session_id", "sessionId", "sessionID", "child_session_id", "childSessionId",
-		"metadata.session_id", "metadata.sessionId", "metadata.sessionID", "metadata.child_session_id",
-		"extra_body.session_id", "extra_body.sessionId", "extra_body.sessionID",
-	}},
+	bodySessionIDs,
 	{"task:", []string{
 		"task_id", "taskId", "taskID", "action_id", "actionId", "actionID",
 		"metadata.task_id", "metadata.taskId", "metadata.taskID",
@@ -61,7 +63,7 @@ var bodySessionSources = []sessionSource{
 	// 未识别出 Claude Code 会话的 metadata.user_id 整串作为普通用户标识。
 	{"user:", []string{"metadata.user_id"}},
 	{"conv:", []string{
-		"conversation_id", "conversationId", "chat_id", "chatId",
+		"labels.conversation_id", "conversation_id", "conversationId", "chat_id", "chatId",
 		"metadata.conversation_id", "extra_body.conversation_id",
 	}},
 }
@@ -78,7 +80,7 @@ func sessionKey(r *http.Request, body []byte, upstreamPath string) string {
 }
 
 // sessionSignal 按优先级返回会话信号，与上游路径无关的显式会话 ID 优先：
-// Claude Code 请求头与 metadata.user_id、Codex 请求头、通用请求头、请求体字段，最后是第一条 user 消息的内容兜底。
+// Claude Code 请求头与 metadata.user_id、Codex 请求头、Antigravity、通用请求头、请求体字段，最后是第一条 user 消息的内容兜底。
 // 显式信号形如 "前缀:ID"，ID 不含控制字符；兜底以 "content\x00" 开头，两者互不混淆。
 // 请求体不是合法 JSON 对象时跳过请求体来源，请求头信号仍然有效。
 func sessionSignal(header http.Header, body []byte, upstreamPath string) string {
@@ -92,22 +94,35 @@ func sessionSignal(header http.Header, body []byte, upstreamPath string) string 
 	if id := codexSessionID(header); id != "" {
 		return "codex:" + id
 	}
+	if id := headerSessionID(header, "X-Http-Session-Id"); id != "" {
+		return "agy:" + id
+	}
+	if id := antigravitySessionID(fields); id != "" {
+		return "agy:" + id
+	}
 	for _, source := range headerSessionSources {
 		if id := headerSessionID(header, source.names...); id != "" {
 			return source.prefix + id
 		}
 	}
 	for _, source := range bodySessionSources {
-		for _, path := range source.names {
-			if id := normalizeSessionID(fields.str(path)); id != "" {
-				return source.prefix + id
-			}
+		if id := fields.sessionID(source); id != "" {
+			return source.prefix + id
 		}
 	}
 	if fields.top == nil {
 		return ""
 	}
 	return contentSignal(fields.top, upstreamPath)
+}
+
+func (f *requestFields) sessionID(source sessionSource) string {
+	for _, path := range source.names {
+		if id := normalizeSessionID(f.str(path)); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // normalizeSessionID 校验显式会话 ID：含控制字符、裁剪空白后为空或超过 maxSessionIDBytes 时返回空字符串，

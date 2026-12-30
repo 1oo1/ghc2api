@@ -27,6 +27,7 @@ package copilot
 
 import (
 	"bytes"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -275,7 +276,17 @@ func typeToolSchemas(tools []byte) ([]byte, bool) {
 		root = parseJSONTree(tools)
 		edits = nil
 	}
-	forEachToolSchema(root, func(schema *jsonNode) { collectUntyped(schema, schema, true, &edits) })
+	work := schemaWork(64<<20) + 32*schemaWork(len(tools))
+	forEachToolSchema(root, func(schema *jsonNode) {
+		if work < 0 {
+			return
+		}
+		reader := schemaReader{root: schema, work: &work}
+		reader.collectUntyped(schema, true, &edits)
+	})
+	if work < 0 {
+		return tools, listsChanged
+	}
 	out, typed := applyEdits(tools, edits)
 	return out, listsChanged || typed
 }
@@ -337,17 +348,23 @@ func geminiSingleType(s, types *jsonNode) string {
 
 // collectUntyped 为 node 及其之下每个缺 type 的 schema 加一个编辑：在它的左花括号之后写入说得出的类型。root 是工具 schema 的根，
 // isRoot 表示 node 就是根。
-func collectUntyped(root, node *jsonNode, isRoot bool, edits *[]textEdit) {
+func (r *schemaReader) collectUntyped(node *jsonNode, isRoot bool, edits *[]textEdit) {
+	if *r.work < 0 {
+		return
+	}
 	switch {
 	case node.isArray():
 		for _, v := range node.kids {
-			collectUntyped(root, v, false, edits)
+			r.collectUntyped(v, false, edits)
 		}
 	case node.isObject():
 		union := !isRoot && (node.get("anyOf") != nil || node.get("oneOf") != nil)
 		if !union && node.get("type") == nil {
-			if t := geminiSchemaType(root, node, isRoot); t != "" {
-				text := `"type":"` + t + `"`
+			if t := r.geminiSchemaType(node, isRoot); t != "" {
+				if !r.work.take(16 + len(t)) {
+					return
+				}
+				text := `"type":` + string(geminiQuote(t))
 				if t == "object" && bareObject(node) {
 					// Copilot 对没有 properties 的 object 返回 400，而 Shapes 在本步之前运行，处理不到这里新补的 object
 					text += `,"properties":{}`
@@ -362,10 +379,10 @@ func collectUntyped(root, node *jsonNode, isRoot bool, edits *[]textEdit) {
 			switch {
 			case schemaMaps[k.name]:
 				for _, s := range node.kids[i].kids {
-					collectUntyped(root, s, false, edits)
+					r.collectUntyped(s, false, edits)
 				}
 			case typeWalkOne[k.name]:
-				collectUntyped(root, node.kids[i], false, edits)
+				r.collectUntyped(node.kids[i], false, edits)
 			}
 		}
 	}
@@ -382,13 +399,26 @@ func bareObject(n *jsonNode) bool {
 	return true
 }
 
-// refExpansionBudget 是为一个节点推断类型时最多展开的 $ref 次数。正常 schema 只展开个位数；
+// 一个工具内相同目标、相同深度的类型集合只计算一次。深度不同可能触及不同的递归上限。
+type schemaReader struct {
+	root  *jsonNode
+	work  *schemaWork
+	index refIndex
+	types map[schemaDepth]map[string]bool
+}
+
+type schemaDepth struct {
+	target *jsonNode
+	depth  int
+}
+
+// refExpansionBudget 是为一个节点推断类型时最多新展开的 $ref 次数。正常 schema 只展开个位数；
 // 没有预算时，$defs 里 allOf 的分支互相引用（环）会按分支数的深度次方展开（与 objectRootRefBudget 同理）。
 // 用尽后再遇到的 $ref 按不可解析处理，该节点不补 type。
 const refExpansionBudget = 256
 
 // geminiSchemaType 返回缺 type 的 schema s 补的那一个类型，保持原样时返回空串。
-func geminiSchemaType(root, s *jsonNode, isRoot bool) string {
+func (r *schemaReader) geminiSchemaType(s *jsonNode, isRoot bool) string {
 	if t := keywordType(s); t == "object" || t == "array" {
 		// properties、items 先于取值说话：带 items 的 schema 配一个字符串 enum 被补成 "string"，
 		// 发给 Google 就成了字符串上有 items，Antigravity 因此拒绝了整个轮次
@@ -409,7 +439,10 @@ func geminiSchemaType(root, s *jsonNode, isRoot bool) string {
 		return valuesType(rest)
 	}
 	budget := refExpansionBudget
-	ts := schemaTypes(root, s, 0, &budget)
+	ts := maps.Clone(r.schemaTypes(s, 0, &budget))
+	if budget < 0 || *r.work < 0 {
+		return ""
+	}
 	delete(ts, "null")
 	if ts["integer"] && ts["number"] {
 		delete(ts, "integer")
@@ -446,26 +479,38 @@ func geminiSchemaType(root, s *jsonNode, isRoot bool) string {
 
 // schemaTypes 返回 s 可能有的类型的集合：由它的 type、关键字、取值，或分支（含 $ref 指向的 schema）说出；说不出时返回 nil。
 // budget 是还能展开的 $ref 次数，见 refExpansionBudget。
-func schemaTypes(root, s *jsonNode, depth int, budget *int) map[string]bool {
-	if depth > 16 || !s.isObject() {
+func (r *schemaReader) schemaTypes(s *jsonNode, depth int, budget *int) map[string]bool {
+	if depth > 16 || !s.isObject() || *budget < 0 || !r.work.take(64+len(s.raw)) {
 		return nil
 	}
 	ts := map[string]bool{}
 	if t := s.get("type"); t != nil {
 		for _, v := range t.elements() {
 			ts[v.text()] = true
+			if len(ts) > 3 {
+				break
+			} // 去掉 null、合并 integer 和 number 后仍有多个类型。
 		}
 		return ts
 	}
 	if ref := s.get("$ref"); ref != nil && ref.kind == '"' {
-		if *budget <= 0 {
-			return nil
+		if r.types == nil {
+			r.types = make(map[schemaDepth]map[string]bool)
+			r.index = refIndex{members: make(map[*jsonNode]map[string]*jsonNode), targets: make(map[*jsonNode]bool)}
+		}
+		at := schemaDepth{r.index.resolve(r.root, ref.text()), depth + 1}
+		if known, ok := r.types[at]; ok {
+			return known
 		}
 		*budget--
-		if t := refTarget(root, ref.text()); t != nil {
-			return schemaTypes(root, t, depth+1, budget)
+		if *budget < 0 {
+			return nil
 		}
-		return nil
+		ts = r.schemaTypes(at.target, depth+1, budget)
+		if *budget >= 0 && *r.work >= 0 {
+			r.types[at] = ts
+		}
+		return ts
 	}
 	if enum, constant := s.get("enum"), s.get("const"); enum.isArray() || constant != nil {
 		vals := enum.elements()
@@ -498,12 +543,21 @@ func schemaTypes(root, s *jsonNode, depth int, budget *int) map[string]bool {
 		}
 		known := false
 		for _, b := range branches.kids {
-			bt := schemaTypes(root, b, depth+1, budget)
+			bt := r.schemaTypes(b, depth+1, budget)
+			if *budget < 0 || *r.work < 0 {
+				return nil
+			}
 			if len(bt) == 0 && k != "allOf" {
 				return nil
 			}
 			for t := range bt {
+				if !r.work.take(len(t)) {
+					return nil
+				}
 				ts[t] = true
+				if len(ts) > 3 {
+					return ts
+				}
 				known = true
 			}
 		}
@@ -576,14 +630,6 @@ func valuesType(vals []*jsonNode) string {
 		}
 	}
 	return t
-}
-
-// refTarget 返回本地 $ref（"#"、"#/$defs/x"）在 root 中指向的 schema；不是本地引用或指向的位置不存在时返回 nil。
-func refTarget(root *jsonNode, ref string) *jsonNode {
-	if ref != "#" && !strings.HasPrefix(ref, "#/") {
-		return nil
-	}
-	return root.pointer(localRefTokens(ref))
 }
 
 func localRefTokens(ref string) []string {

@@ -60,10 +60,11 @@ type Service struct {
 	// refusalSeq 在锁内递增，删除记录后也不重置，避免不同拒绝的版本相同。
 	refusalSeq uint64
 
-	imageCapsMu     sync.Mutex
-	imageCaps       map[string]int
-	samplingMu      sync.Mutex
-	samplingRefused map[samplingKey]samplingFields
+	imageCapsMu  sync.Mutex
+	imageCaps    map[string]int
+	samplingMu   sync.Mutex
+	sampling     map[samplingKey]samplingRules
+	shortCallIDs sync.Map // callIDKey → struct{}，仅保存本账号已确认的长度限制
 
 	// onResponseHeaders 是可选钩子：生成请求拿到上游响应后（400 分支与流式透传之前）以响应头调用，
 	// 由 newPoolAccount 装配为账号的额度头合并（applyQuotaHeaders）；为 nil 时跳过。创建后只读，无需加锁。
@@ -498,6 +499,9 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		return res, nil
 	}
 	send := s.samplingSender(model, path, list, body, sendOnce)
+	if path != "/responses" {
+		send = s.callIDSender(model, path, list, send)
+	}
 	refusedVersion := s.refusalVersion(model)
 	res, err := send(body)
 	if err == nil && path == "/responses" {

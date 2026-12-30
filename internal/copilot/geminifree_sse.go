@@ -26,10 +26,37 @@ type geminiFragment struct {
 }
 
 type geminiStreamCall struct {
-	name      string
-	paths     *geminiFreePath
-	args      []byte
-	fragments []geminiFragment
+	name            string
+	paths           *geminiFreePath
+	args            []byte
+	fragments       []geminiFragment
+	choice          int64
+	depth           int
+	quoted, escaped bool
+}
+
+// whole 只扫描本次新增的参数，避免逐片重读长参数。引号内的括号不结束对象。
+func (c *geminiStreamCall) whole(part string) bool {
+	for i := 0; i < len(part); i++ {
+		b := part[i]
+		switch {
+		case c.escaped:
+			c.escaped = false
+		case c.quoted:
+			c.escaped, c.quoted = b == '\\', b != '"'
+		case b == '"':
+			c.quoted = true
+		case b == '{' || b == '[':
+			c.depth++
+		case b == '}' || b == ']':
+			c.depth--
+			if c.depth == 0 {
+				// finishCall 会校验完整 JSON，畸形实参仍原样发送。
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type geminiStreamEvent struct {
@@ -37,15 +64,23 @@ type geminiStreamEvent struct {
 	edits      []textEdit
 }
 
+type geminiPosition struct {
+	index int64
+	id    string
+}
+
 type geminiFreeStream struct {
-	tools    geminiFreeTools
-	calls    map[geminiCallKey]*geminiStreamCall
-	pending  map[int64]bool
-	events   []geminiStreamEvent
-	size     int
-	tail     []byte
-	deadline time.Time
-	disabled bool
+	positions map[geminiCallKey]geminiPosition
+	used      map[geminiCallKey]bool
+	next      map[int64]int64
+	tools     geminiFreeTools
+	calls     map[geminiCallKey]*geminiStreamCall
+	pending   map[int64]int
+	events    []geminiStreamEvent
+	size      int
+	tail      []byte
+	deadline  time.Time
+	disabled  bool
 }
 
 // release 提交已完成的窗口，或逐字节释放窗口及尚未成帧的尾部并关闭适配。
@@ -55,13 +90,6 @@ func (s *geminiFreeStream) release(commit bool) []byte {
 		wire := event.wire
 		if commit && len(event.edits) != 0 {
 			data, _ := applyEdits(event.data, event.edits)
-			// withData 写入一条 data 行，多行 JSON 先压成单行。
-			if bytes.IndexByte(data, '\n') >= 0 {
-				var compact bytes.Buffer
-				if json.Compact(&compact, data) == nil {
-					data = compact.Bytes()
-				}
-			}
 			wire = withData(wire, data)
 		}
 		out = append(out, wire...)
@@ -95,11 +123,13 @@ func (s *geminiFreeStream) event(wire []byte) []byte {
 		return append(s.release(false), wire...)
 	}
 	if !json.Valid(data) {
-		return s.holdOrForward(wire, nil)
+		return s.holdOrForward(wire, nil, nil)
 	}
 
 	root := parseJSONTree(data)
 	finished := make(map[int64]bool)
+	var ready []*geminiStreamCall
+	var edits []textEdit
 	choices := root.get("choices")
 	if choices.isArray() {
 		for _, choice := range choices.kids {
@@ -110,13 +140,13 @@ func (s *geminiFreeStream) event(wire []byte) []byte {
 			calls := choice.get("delta").get("tool_calls")
 			if calls.isArray() {
 				for _, call := range calls.kids {
-					if !s.fragment(index, call) {
+					if !s.fragment(index, call, &ready, &edits) {
 						return append(s.release(false), wire...)
 					}
 				}
 			}
 			reason := geminiString(choice.get("finish_reason"))
-			if s.pending[index] {
+			if s.pending[index] > 0 {
 				switch reason {
 				case "length", "content_filter":
 					return append(s.release(false), wire...)
@@ -131,14 +161,24 @@ func (s *geminiFreeStream) event(wire []byte) []byte {
 		}
 	}
 
-	out := s.holdOrForward(wire, data)
-	if s.disabled || len(finished) == 0 {
+	out := s.holdOrForward(wire, data, edits)
+	// 末片所在事件入队后就还原这一调用，无需等到 choice 结束。
+	for _, call := range ready {
+		s.finishCall(call)
+		s.pending[call.choice]--
+		if s.pending[call.choice] == 0 {
+			delete(s.pending, call.choice)
+		}
+	}
+	if len(finished) == 0 && len(ready) == 0 {
 		return out
 	}
-	for key, call := range s.calls {
-		if finished[key.choice] {
-			s.finishCall(call)
-			delete(s.calls, key)
+	if len(finished) > 0 {
+		for key, call := range s.calls {
+			if finished[key.choice] {
+				s.finishCall(call)
+				delete(s.calls, key)
+			}
 		}
 	}
 	for index := range finished {
@@ -150,15 +190,55 @@ func (s *geminiFreeStream) event(wire []byte) []byte {
 	return out
 }
 
-func (s *geminiFreeStream) fragment(choice int64, node *jsonNode) bool {
+// 同一个 choice 内，有的上游给不同调用一直发 index:0。只有带函数名的新 ID
+// 才另起调用，后续没有名称的参数片段沿用最近的映射。正常流保留原索引。
+func (s *geminiFreeStream) position(choice, index int64, id string, named bool) (int64, bool) {
+	if s.positions == nil {
+		s.positions = map[geminiCallKey]geminiPosition{}
+		s.used = map[geminiCallKey]bool{}
+		s.next = map[int64]int64{}
+	}
+	key := geminiCallKey{choice, index}
+	pos, ok := s.positions[key]
+	if !ok || named && id != "" && pos.id != "" && id != pos.id {
+		if len(s.used) >= maxResponseItems || len(id) > maxResponseIDBytes {
+			return 0, false
+		}
+		if s.used[key] {
+			index = s.next[choice]
+			for s.used[geminiCallKey{choice, index}] {
+				index++
+			}
+			s.next[choice] = index + 1
+		}
+		pos = geminiPosition{index, id}
+		s.used[geminiCallKey{choice, index}] = true
+		s.positions[key] = pos
+	} else if pos.id == "" && id != "" && len(id) <= maxResponseIDBytes {
+		pos.id = id
+		s.positions[key] = pos
+	}
+	return pos.index, true
+}
+
+func (s *geminiFreeStream) fragment(choice int64, node *jsonNode, ready *[]*geminiStreamCall, edits *[]textEdit) bool {
 	index, ok := geminiStreamIndex(node.get("index"))
 	if !ok {
 		return true
 	}
-	key := geminiCallKey{choice, index}
-	call := s.calls[key]
 	fn := node.get("function")
-	if name := geminiString(fn.get("name")); name != "" {
+	name := geminiString(fn.get("name"))
+	mapped, ok := s.position(choice, index, geminiString(node.get("id")), name != "")
+	if !ok {
+		return false
+	}
+	if mapped != index {
+		v := node.get("index")
+		*edits = append(*edits, textEdit{v.at, v.at + len(v.raw), strconv.FormatInt(mapped, 10)})
+	}
+	key := geminiCallKey{choice, mapped}
+	call := s.calls[key]
+	if name != "" {
 		paths := s.tools[name]
 		if call != nil {
 			// 参数开始后出现另一名称，无法可靠归属已缓存的片段。
@@ -172,7 +252,7 @@ func (s *geminiFreeStream) fragment(choice int64, node *jsonNode) bool {
 				if len(s.calls) >= geminiMaxCalls {
 					return false
 				}
-				call = &geminiStreamCall{name: name, paths: paths}
+				call = &geminiStreamCall{name: name, paths: paths, choice: choice}
 			}
 			s.calls[key] = call
 		} else {
@@ -195,23 +275,30 @@ func (s *geminiFreeStream) fragment(choice int64, node *jsonNode) bool {
 	}
 	call.args = append(call.args, part...)
 	if len(call.fragments) == 0 {
-		s.pending[choice] = true
+		s.pending[choice]++
 	}
 	call.fragments = append(call.fragments, geminiFragment{
 		event: len(s.events),
 		edit:  textEdit{args.at, args.at + len(args.raw), `""`},
 	})
+	if call.whole(part) {
+		*ready = append(*ready, call)
+		delete(s.calls, key)
+	}
 	return true
 }
 
-func (s *geminiFreeStream) holdOrForward(wire, data []byte) []byte {
+func (s *geminiFreeStream) holdOrForward(wire, data []byte, edits []textEdit) []byte {
 	if len(s.pending) == 0 {
+		if out, changed := applyEdits(data, edits); changed {
+			return withData(wire, out)
+		}
 		return wire
 	}
 	if len(s.events) == 0 {
 		s.deadline = time.Now().Add(geminiWindowTime)
 	}
-	s.events = append(s.events, geminiStreamEvent{wire: bytes.Clone(wire), data: data})
+	s.events = append(s.events, geminiStreamEvent{wire: bytes.Clone(wire), data: data, edits: edits})
 	s.size += len(wire)
 	return nil
 }
@@ -293,7 +380,7 @@ func streamGeminiFree(ctx context.Context, cancel context.CancelFunc, w http.Res
 		<-done
 	}()
 
-	state := geminiFreeStream{tools: tools, calls: make(map[geminiCallKey]*geminiStreamCall), pending: make(map[int64]bool)}
+	state := geminiFreeStream{tools: tools, calls: make(map[geminiCallKey]*geminiStreamCall), pending: make(map[int64]int)}
 	timer := time.NewTimer(geminiWindowTime)
 	timer.Stop()
 	defer timer.Stop()
