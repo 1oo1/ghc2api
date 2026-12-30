@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -860,8 +861,11 @@ func TestManagementDeleteRemovesCredentialAndAccount(t *testing.T) {
 
 // TestManagementDeleteKeepsInFlightRequestAlive 删除正在处理请求的账号不影响该请求；删除之后不再选中它。
 func TestManagementDeleteKeepsInFlightRequestAlive(t *testing.T) {
+	logs := captureJSONSlog(t, slog.LevelInfo)
 	up := newMgmtUpstream(t)
 	p, _ := mgmtNewPool(t, up, 0, "alice", "bob")
+	// 模拟模型名命中只有 alice 才知道的敏感值。写完成摘要时 alice 已经离开账号池。
+	p.findAccount("alice").service.addSecret("gpt-4.1")
 	hold := up.holdGenerations("oauth-alice")
 
 	done := make(chan *httptest.ResponseRecorder, 1)
@@ -883,6 +887,9 @@ func TestManagementDeleteKeepsInFlightRequestAlive(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("进行中的请求没有完成")
+	}
+	if strings.Contains(logs.String(), "gpt-4.1") || !strings.Contains(logs.String(), `"model":"[REDACTED]"`) {
+		t.Errorf("账号删除后摘要的 model 应保持脱敏: %s", logs)
 	}
 
 	for range 4 {

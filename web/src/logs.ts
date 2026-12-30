@@ -104,12 +104,12 @@ export type LogGroup = {
   requestId?: number;
   runId?: string;
   epoch: number;
-  /** 组内最早、最晚记录的 ts。 */
+  /** 开始时间（缺少请求开始记录时可由完成时间与耗时推算）、组内最晚记录的 ts。 */
   start: number;
   end: number;
   /** 按 (ts, line) 升序。 */
   items: LogItem[];
-  /** 取自组内 msg === "收到客户端请求" 的记录的 method、path。 */
+  /** 取自「收到客户端请求」，缺失时使用「客户端请求处理完成」的 method、path。 */
   method?: string;
   path?: string;
   /** 取自组内 msg === "客户端请求处理完成" 的记录的 status、duration_ms（须为 number）。 */
@@ -213,15 +213,22 @@ function buildGroup(key: string, entries: LogEntry[]): LogGroup {
     items: buildItems(entries),
     level: first.level,
   };
-  for (const { msg, level, fields } of entries) {
+  let received = false;
+  for (const { msg, level, fields, ts } of entries) {
     if (levelRank(level) > levelRank(group.level)) group.level = level;
     if (msg === REQUEST_START_MSG) {
+      received = true;
       if (typeof fields.method === "string") group.method = fields.method;
       if (typeof fields.path === "string") group.path = fields.path;
     } else if (msg === REQUEST_DONE_MSG) {
+      if (typeof fields.method === "string") group.method ??= fields.method;
+      if (typeof fields.path === "string") group.path ??= fields.path;
       if (typeof fields.status === "number") group.status = fields.status;
-      if (typeof fields.duration_ms === "number")
+      if (typeof fields.duration_ms === "number") {
         group.durationMs = fields.duration_ms;
+        if (!received && Number.isSafeInteger(group.durationMs) && group.durationMs >= 0)
+          group.start = Math.min(group.start, ts - group.durationMs);
+      }
     }
   }
   return group;

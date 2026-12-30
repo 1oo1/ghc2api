@@ -125,7 +125,7 @@ func (s *Service) retryStaleItems(ctx context.Context, w http.ResponseWriter, re
 	}
 	cleaned, canRetry := withoutConnectionItems(outBody)
 	// 日志不含请求正文。
-	s.log(ctx, slog.LevelWarn, "上游拒绝了与连接绑定的输入项", "status", res.StatusCode, "model", model, "retry", canRetry)
+	s.log(ctx, slog.LevelWarn, "上游拒绝了与连接绑定的输入项", "status", res.StatusCode, "model", modelForLog(model), "retry", canRetry)
 	if !canRetry {
 		ignoreStaleItems(w, res)
 		return res, nil
@@ -136,7 +136,7 @@ func (s *Service) retryStaleItems(ctx context.Context, w http.ResponseWriter, re
 		return nil, err
 	}
 	if rejectedStaleItems(retry) {
-		s.log(ctx, slog.LevelWarn, "清理输入项后上游仍拒绝", "status", retry.StatusCode, "model", model, "retry", false)
+		s.log(ctx, slog.LevelWarn, "清理输入项后上游仍拒绝", "status", retry.StatusCode, "model", modelForLog(model), "retry", false)
 		ignoreStaleItems(w, retry)
 	}
 	return retry, nil

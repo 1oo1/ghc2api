@@ -120,7 +120,7 @@ func (s *Service) getModelsFor(ctx context.Context, current session, id string) 
 		s.log(ctx, slog.LevelDebug, "复用缓存的 Copilot 模型列表", "model_count", len(s.models.Data))
 		return s.models, nil
 	}
-	s.log(ctx, slog.LevelInfo, "开始刷新 Copilot 模型列表")
+	s.log(ctx, slog.LevelDebug, "开始刷新 Copilot 模型列表")
 	var wire struct {
 		Data []json.RawMessage `json:"data"`
 	}
@@ -175,7 +175,7 @@ func (s *Service) getModelsFor(ctx context.Context, current session, id string) 
 	if err := s.writeCacheUnlessCooling("models", list); err != nil {
 		s.log(ctx, slog.LevelWarn, "写入磁盘模型缓存失败", "error", s.redactString(err.Error()))
 	}
-	s.log(ctx, slog.LevelInfo, "Copilot 模型列表刷新完成", "model_count", len(list.Data))
+	s.log(ctx, slog.LevelDebug, "Copilot 模型列表刷新完成", "model_count", len(list.Data))
 	return list, nil
 }
 
@@ -291,7 +291,7 @@ func (list modelList) endpoints(id string) []string {
 }
 
 func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
-	s.log(r.Context(), slog.LevelInfo, "开始查询 Copilot 模型列表")
+	s.log(r.Context(), slog.LevelDebug, "开始查询 Copilot 模型列表")
 	current, err := s.getSession(r.Context())
 	if err != nil {
 		s.handleError(r.Context(), w, err)
@@ -312,7 +312,7 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
-	s.log(r.Context(), slog.LevelInfo, "Copilot 模型列表已返回", "visible_count", len(data))
+	s.log(r.Context(), slog.LevelDebug, "Copilot 模型列表已返回", "visible_count", len(data))
 }
 
 func (s *Service) acceptTerms(ctx context.Context, current session, model string) {
@@ -323,7 +323,8 @@ func (s *Service) acceptTerms(ctx context.Context, current session, model string
 	if !s.models.Waiting[model] || !s.models.RestrictedTo[model].allows(s.modelTier.Load()) {
 		return
 	}
-	s.log(ctx, slog.LevelInfo, "开始接受模型使用条款", "model", model)
+	logModel := modelForLog(model)
+	s.log(ctx, slog.LevelDebug, "开始接受模型使用条款", "model", logModel)
 	if s.fetchJSON(ctx, current, http.MethodPost, "/models/"+url.PathEscape(model)+"/policy",
 		[]byte(`{"state":"enabled"}`), nil) == nil {
 		delete(s.models.Waiting, model)
@@ -337,9 +338,9 @@ func (s *Service) acceptTerms(ctx context.Context, current session, model string
 				}
 			}
 		}
-		s.log(ctx, slog.LevelInfo, "模型使用条款已接受", "model", model)
+		s.log(ctx, slog.LevelInfo, "模型使用条款已接受", "model", logModel)
 	} else {
-		s.log(ctx, slog.LevelWarn, "接受模型使用条款失败", "model", model)
+		s.log(ctx, slog.LevelWarn, "接受模型使用条款失败", "model", logModel)
 	}
 }
 

@@ -557,7 +557,7 @@ func TestPoolAuthenticationAndHealth(t *testing.T) {
 // TestPoolLogsIncreasingRequestIDsAndAccountIndex 检查 request_id 在 Pool 内严格递增（因此也唯一），
 // 且每个请求的日志带有一致的 account 下标。
 func TestPoolLogsIncreasingRequestIDsAndAccountIndex(t *testing.T) {
-	logs := captureJSONSlog(t, slog.LevelInfo)
+	logs := captureJSONSlog(t, slog.LevelDebug)
 	upstream := newPoolUpstream(t)
 	p := testPool(t, poolUserConfigs(t, upstream.client(), "a", "b"))
 	for i := range poolRequestsTotal {
@@ -605,6 +605,44 @@ func TestPoolLogsIncreasingRequestIDsAndAccountIndex(t *testing.T) {
 	want := []any{float64(0), float64(1), float64(0), float64(1)}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("各请求日志中的 account = %v, want %v", got, want)
+	}
+}
+
+func TestPoolInfoSummaryAfterFailover(t *testing.T) {
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+		level              string
+	}{
+		{"GET", "/v1/models", "", http.StatusTooManyRequests, "WARN"},
+		{"POST", "/v1/chat/completions", poolChatBody, http.StatusServiceUnavailable, "ERROR"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			logs := captureJSONSlog(t, slog.LevelInfo)
+			up := newPoolUpstream(t)
+			up.failSession("oauth-a", poolFailure{tc.status, `{}`})
+			p := testPool(t, poolUserConfigs(t, up.client(), "a", "b"))
+			if w := poolRequest(p, tc.method, tc.path, tc.body); w.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			var failed, done int
+			for _, entry := range jsonLogEntries(t, logs.Bytes()) {
+				if entry["msg"] == "上游 API 响应已收到" && entry["level"] == tc.level && entry["status"] == float64(tc.status) &&
+					entry["user"] == "a" && entry["request_id"] == float64(1) {
+					failed++
+				}
+				if entry["level"] == "INFO" {
+					done++
+					if entry["msg"] != msgRequestDone || entry["user"] != "b" || entry["account"] != float64(1) ||
+						entry["status"] != float64(http.StatusOK) || entry["request_id"] != float64(1) {
+						t.Errorf("切换账号后的摘要错误: %v", entry)
+					}
+				}
+			}
+			if failed != 1 || done != 1 {
+				t.Fatalf("应记录账号 a 的上游错误和账号 b 的成功摘要: %s", logs)
+			}
+		})
 	}
 }
 
@@ -694,7 +732,7 @@ func TestPoolLogsRedactAccountTokensFromRequestPath(t *testing.T) {
 // TestPoolLogsClientRequestHeadersWithSensitiveRedacted Pool 的"收到客户端请求"日志与单账号 Service 一致，
 // 同样记录请求头并对 Authorization、X-Api-Key 脱敏。
 func TestPoolLogsClientRequestHeadersWithSensitiveRedacted(t *testing.T) {
-	logs := captureJSONSlog(t, slog.LevelInfo)
+	logs := captureJSONSlog(t, slog.LevelDebug)
 	configs := poolConfigs(t, newPoolUpstream(t).client(), "oauth-a", "oauth-b")
 	for i := range configs {
 		configs[i].APIKey = clientHeaderSecret
@@ -832,7 +870,14 @@ func TestPoolLogsUserAndAccountIndexPerAccount(t *testing.T) {
 
 	wantUser := map[float64]string{0: "alice", 1: ""} // 账号下标 -> 期望的 user 字段（空表示不应出现）
 	seen := map[float64]bool{}
-	for _, entry := range jsonLogEntries(t, logs.Bytes()) {
+	entries := jsonLogEntries(t, logs.Bytes())
+	if len(entries) != 2 {
+		t.Fatalf("两次生成应各有一条摘要: %s", logs)
+	}
+	for _, entry := range entries {
+		if entry["msg"] != msgRequestDone || entry["level"] != "INFO" || entry["model"] != "gpt-4.1" {
+			t.Errorf("生成请求摘要 = %v", entry)
+		}
 		account, ok := entry["account"].(float64)
 		if !ok {
 			continue

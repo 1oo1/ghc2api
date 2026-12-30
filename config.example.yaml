@@ -66,8 +66,9 @@ account_cooldown: "2h"
 # 模型列表、健康检查与管理接口不占用名额；名额在请求结束（含流式响应结束）后释放。
 max_concurrent_requests: 32
 
-# 日志级别：debug、info、warn 或 error。debug 会记录脱敏后的完整上游 API 正文，
-# 会增加内存和日志占用；日志中也可能包含提示词和生成内容等业务数据。
+# 可选 debug、info、warn 或 error。info 记录业务请求完成摘要和重要事件。
+# debug 还会记录成功的健康检查与控制台轮询、脱敏后的请求头和完整上游 API 正文，
+# 增加内存和日志占用，可能包含提示词和生成内容等业务数据。
 log_level: "info"
 
 # 是否同时把日志输出到标准错误（终端、docker logs）。默认 true；false 时日志只写入日志文件，终端不再打印

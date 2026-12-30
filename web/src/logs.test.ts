@@ -398,6 +398,18 @@ test("groupLogs 汇总 method、path、status、durationMs", () => {
   expect(g.path).toBe("/v1/chat/completions");
   expect(g.status).toBe(200);
   expect(g.durationMs).toBe(1234);
+  expect(g.start).toBe(BASE);
+});
+
+test("groupLogs 在 INFO 下从完成摘要读取路径并按推算的请求开始时间排序", () => {
+  const groups = groupLogs([
+    entry(0, 80, "客户端请求处理完成", { method: "GET", path: "/v1/models", status: 200, duration_ms: 10 }, { requestId: 2 }),
+    entry(1, 100, "客户端请求处理完成", { method: "POST", path: "/v1/responses", status: 200, duration_ms: 90 }, { requestId: 1 }),
+  ]);
+  expect(groups.map((g) => g.requestId)).toEqual([2, 1]);
+  expect(groups[1]).toMatchObject({
+    method: "POST", path: "/v1/responses", status: 200, durationMs: 90, start: BASE + 10, end: BASE + 100,
+  });
 });
 
 test("groupLogs 没有请求/完成记录时汇总字段缺失", () => {

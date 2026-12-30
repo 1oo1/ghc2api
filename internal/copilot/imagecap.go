@@ -65,7 +65,7 @@ func (s *Service) retryGeminiImageCap(ctx context.Context, res *http.Response, o
 	if removed == 0 || bytes.Equal(fitted, sentBody) {
 		return res, nil
 	}
-	s.log(ctx, slog.LevelWarn, "上游拒绝图片超限，裁剪历史图片后重试", "model", model, "image_limit", limit, "omitted_images", removed)
+	s.log(ctx, slog.LevelWarn, "上游拒绝图片超限，裁剪历史图片后重试", "model", modelForLog(model), "image_limit", limit, "omitted_images", removed)
 	_ = res.Body.Close()
 	retry, err := send(fitted)
 	if err == nil {

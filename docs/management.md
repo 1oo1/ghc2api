@@ -7,6 +7,7 @@
 - 仅 `management_key` 非空（去除首尾空白后至少 32 字节，且不同于 `api_key`）时注册。留空则 `/management` 与 `/v0/management/*` 不存在：与其他未注册路径一样先校验服务密钥，无有效 `api_key` 返回 401，有则 404。
 - 鉴权 `Authorization: Bearer <控制台令牌>`（见下文「控制台令牌」）。管理密钥只能用于 `POST /v0/management/session`（路径须完全一致，常量时间比较）换取令牌，访问其他管理接口一律 401；脚本调用管理接口也需先换取令牌。
 - 鉴权失败返回 401：`POST /v0/management/session` 的消息为 `管理密钥无效或缺失`，其他路径为 `控制台令牌无效或缺失`。同时输出一条鉴权失败告警（字段 `method`、`path` 各最多 256 字节，按 UTF-8 字符边界截断，以及 `remote_addr`），不输出请求日志。`api_key` 与 `X-Api-Key` 均不能访问管理接口；`/management` 页面本身无需鉴权。鉴权只作用于 `/v0/management/` 前缀，且位于请求日志之外。路径清理重定向（如 `/v0/management//accounts`）同样发生在该前缀下，因此必须先携带有效令牌才会被重定向（清理前的路径不是 session 路径，不接受管理密钥）；`/management` 上由 ServeMux 直接产生的 405、404 不需要管理密钥，照常输出请求日志。
+- 账号列表和设备登录状态的 GET、HEAD 请求返回 2xx 时，完成摘要只在 `debug` 下记录。写操作与非 2xx 响应的日志规则见 [日志级别与字段](config.md#日志)。
 - 响应均为 JSON，错误格式同 `writeError`；请求体上限 1 MiB。
 - 密钥通过 HTTP 头发送，监听非本机地址时应置于 TLS 反向代理之后。
 - 控制台响应带 `X-Frame-Options: DENY` 与 `Content-Security-Policy`（含 `default-src 'self'`、`frame-ancestors 'none'`；单文件构建内联 script/style，故 script-src、style-src 允许 `'unsafe-inline'`）。

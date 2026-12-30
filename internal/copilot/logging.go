@@ -48,19 +48,61 @@ func withRequestID(logger *slog.Logger, seq *atomic.Uint64, next http.Handler) h
 	})
 }
 
-// withRequestLog 输出客户端请求的"收到"与"处理完成"日志，然后调用 next。
-// 它必须位于鉴权之内：鉴权失败的请求在此之前已被拒绝，只输出鉴权告警，不输出这两条日志。
-// 日志器与 request_id 由 withRequestID 绑定。
+// requestSummary 只由同步处理请求的 goroutine 填写，供外层在请求结束时记录。
+// 每次尝试账号都覆盖 account，避免故障切换后仍显示第一个账号。
+type requestSummary struct {
+	account []any
+	model   string
+}
+
+type requestSummaryKey struct{}
+
+func summaryFromContext(ctx context.Context) *requestSummary {
+	summary, _ := ctx.Value(requestSummaryKey{}).(*requestSummary)
+	return summary
+}
+
+// model 来自请求正文，长度可能超过单条日志的上限。超长时整体省略，避免截断敏感值后无法脱敏。
+func modelForLog(model string) string {
+	const maxModelLogBytes = 256
+	if len(model) > maxModelLogBytes {
+		return "[OMITTED]"
+	}
+	return model
+}
+
+// withRequestLog 位于鉴权之内，鉴权失败只输出告警。请求头只在 Debug 开启时复制和脱敏。
 func withRequestLog(logf logFunc, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writer := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		started := time.Now()
-		logf(r.Context(), slog.LevelInfo, "收到客户端请求", "method", r.Method, "path", r.URL.Path, "remote_addr", r.RemoteAddr,
-			"headers", clientHeadersForLog(r.Header))
-		next.ServeHTTP(writer, r)
-		logf(r.Context(), slog.LevelInfo, "客户端请求处理完成", "method", r.Method, "path", r.URL.Path,
-			"status", writer.status, "duration_ms", time.Since(started).Milliseconds())
+		ctx := r.Context()
+		if logger := contextLogger(ctx, nil); logger != nil && logger.Enabled(ctx, slog.LevelDebug) {
+			logf(ctx, slog.LevelDebug, "收到客户端请求", "method", r.Method, "path", r.URL.Path, "remote_addr", r.RemoteAddr,
+				"headers", clientHeadersForLog(r.Header))
+		}
+		summary := &requestSummary{}
+		next.ServeHTTP(writer, r.WithContext(context.WithValue(ctx, requestSummaryKey{}, summary)))
+
+		args := []any{"method", r.Method, "path", r.URL.Path, "remote_addr", r.RemoteAddr,
+			"status", writer.status, "duration_ms", time.Since(started).Milliseconds()}
+		args = append(args, summary.account...)
+		if summary.model != "" {
+			args = append(args, "model", summary.model)
+		}
+		logf(ctx, requestLogLevel(r, writer.status), "客户端请求处理完成", args...)
 	})
+}
+
+// 仅下调成功的健康检查与控制台轮询，保留同路径的写操作、重定向和错误响应。
+func requestLogLevel(r *http.Request, status int) slog.Level {
+	if status/100 == 2 && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		switch r.URL.Path {
+		case "/healthz", managementAPIPrefix + "accounts", managementAPIPrefix + "login/status":
+			return slog.LevelDebug
+		}
+	}
+	return slog.LevelInfo
 }
 
 // maxAuthFailureFieldBytes 是鉴权失败告警中 method 与 path 字段的上限（256 字节），避免未通过鉴权的客户端用超长值撑大日志。
@@ -148,7 +190,7 @@ func (s *Service) requestLogger(ctx context.Context) *slog.Logger {
 }
 
 func (s *Service) log(ctx context.Context, level slog.Level, message string, args ...any) {
-	if logger := s.requestLogger(ctx); logger != nil {
+	if logger := s.requestLogger(ctx); logger != nil && logger.Enabled(ctx, level) {
 		safeArgs := append([]any(nil), args...)
 		for i, arg := range safeArgs {
 			if attribute, ok := arg.(slog.Attr); ok {
@@ -216,8 +258,8 @@ func (s *Service) doAPI(ctx context.Context, req *http.Request) (*http.Response,
 	logger := s.requestLogger(ctx)
 	rawURL := req.URL.String()
 	safeURL := s.redactURL(req.URL)
-	s.log(ctx, slog.LevelInfo, "上游 API 请求开始", "method", req.Method, "url", safeURL)
 	if logger != nil && logger.Enabled(ctx, slog.LevelDebug) {
+		s.log(ctx, slog.LevelDebug, "上游 API 请求开始", "method", req.Method, "url", safeURL)
 		body, bodyErr := requestBodyForLog(req)
 		s.logAPIRequestDetail(ctx, logger, req, safeURL, body, bodyErr)
 	}
@@ -718,12 +760,10 @@ func apiStatusLogLevel(status int) slog.Level {
 	switch {
 	case status >= http.StatusInternalServerError:
 		return slog.LevelError
-	case status >= http.StatusBadRequest:
-		return slog.LevelWarn
 	case status >= http.StatusMultipleChoices:
 		return slog.LevelWarn
 	default:
-		return slog.LevelInfo
+		return slog.LevelDebug
 	}
 }
 

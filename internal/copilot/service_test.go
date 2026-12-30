@@ -1029,8 +1029,8 @@ func TestDebugLogsCompleteLargeBufferedMetadataResponseInBoundedEvents(t *testin
 	}
 }
 
-func TestInfoLogsRequestStagesWithoutDebugBodies(t *testing.T) {
-	logs := captureSlog(t, slog.LevelInfo)
+func TestInfoLogsOnlyGenerationSummary(t *testing.T) {
+	logs := captureJSONSlog(t, slog.LevelInfo)
 	s := testService(t, Config{APIKey: testAPIKey, Token: "github-oauth-secret", Client: testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/copilot_internal/v2/token":
@@ -1046,21 +1046,51 @@ func TestInfoLogsRequestStagesWithoutDebugBodies(t *testing.T) {
 	})})
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"gpt-4.1","messages":[{"role":"user","content":"info-request-body-marker"}]}`))
+	request.Header.Set("X-Custom", "info-header-marker")
 	w := httptest.NewRecorder()
 	withTestAPIKey(s.Handler()).ServeHTTP(w, request)
 	if w.Code != http.StatusOK {
 		t.Fatalf("generation response = %d %s", w.Code, w.Body.String())
 	}
-	logOutput := logs.String()
-	for _, stage := range []string{"/v1/chat/completions", "/copilot_internal/v2/token", "/models", "/chat/completions"} {
-		if !strings.Contains(logOutput, stage) {
-			t.Errorf("info request stage %q missing from logs: %s", stage, logOutput)
+	entries := jsonLogEntries(t, logs.Bytes())
+	if len(entries) != 1 {
+		t.Fatalf("首次生成只应输出一条 INFO 摘要: %s", logs)
+	}
+	entry := entries[0]
+	for key, want := range map[string]any{
+		"msg": msgRequestDone, "level": "INFO", "request_id": float64(1),
+		"method": request.Method, "path": request.URL.Path, "remote_addr": request.RemoteAddr,
+		"status": float64(http.StatusOK), "model": "gpt-4.1",
+	} {
+		if got := entry[key]; got != want {
+			t.Errorf("%s = %v, want %v", key, got, want)
 		}
 	}
-	for _, marker := range []string{"info-request-body-marker", "info-response-body-marker"} {
-		if strings.Contains(logOutput, marker) {
-			t.Errorf("info logs contain debug body marker %q: %s", marker, logOutput)
+	if ms, ok := entry["duration_ms"].(float64); !ok || ms < 0 {
+		t.Errorf("duration_ms = %v", entry["duration_ms"])
+	}
+	for _, marker := range []string{"headers", "info-header-marker", "info-request-body-marker", "info-response-body-marker"} {
+		if strings.Contains(logs.String(), marker) {
+			t.Errorf("INFO 不应包含 %q: %s", marker, logs)
 		}
+	}
+}
+
+func TestLongModelDoesNotInflateLogs(t *testing.T) {
+	logs := captureJSONSlog(t, slog.LevelInfo)
+	s := testService(t, Config{APIKey: testAPIKey, Token: "oauth-a", Client: newPoolUpstream(t).client()})
+	model := strings.Repeat("oversized-model", 1024)
+	w := testRequest(s, "POST", "/v1/chat/completions", `{"model":"`+model+`"}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), model) {
+		t.Fatalf("模型名的日志限制不应影响响应，status=%d", w.Code)
+	}
+	if strings.Contains(logs.String(), "oversized-model") {
+		t.Fatalf("超长模型名写入了日志，共 %d 字节", logs.Len())
+	}
+	entries := jsonLogEntries(t, logs.Bytes())
+	if len(entries) != 2 || entries[0]["level"] != "WARN" || entries[1]["msg"] != msgRequestDone ||
+		entries[1]["status"] != float64(w.Code) || entries[1]["duration_ms"] == nil {
+		t.Fatal("超长模型名不应影响告警和请求摘要")
 	}
 }
 
@@ -1086,7 +1116,7 @@ func assertClientRequestHeadersLogged(t *testing.T, output []byte) {
 	t.Helper()
 	var headers map[string]any
 	for _, entry := range jsonLogEntries(t, output) {
-		if entry["msg"] == "收到客户端请求" {
+		if entry["msg"] == msgRequestReceived && entry["level"] == "DEBUG" {
 			headers, _ = entry["headers"].(map[string]any)
 			break
 		}
@@ -1113,7 +1143,7 @@ func assertClientRequestHeadersLogged(t *testing.T, output []byte) {
 // TestServiceLogsClientRequestHeadersWithSensitiveRedacted 单账号 Service 的"收到客户端请求"日志应记录请求头，
 // 其中 Authorization 与 X-Api-Key 必须脱敏。
 func TestServiceLogsClientRequestHeadersWithSensitiveRedacted(t *testing.T) {
-	logs := captureJSONSlog(t, slog.LevelInfo)
+	logs := captureJSONSlog(t, slog.LevelDebug)
 	s := testService(t, Config{Token: "github-secret", APIKey: clientHeaderSecret})
 	if w := sendClientHeaderRequest(withTestAPIKey(s.Handler())); w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404; body=%s", w.Code, w.Body.String())

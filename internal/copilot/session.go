@@ -80,7 +80,7 @@ func (s *Service) getSession(ctx context.Context) (session, error) {
 	if err := s.githubBackoff.blocked(ctx); err != nil {
 		return session{}, err
 	}
-	s.log(ctx, slog.LevelInfo, "开始通过 OAuth 获取 Copilot session")
+	s.log(ctx, slog.LevelDebug, "开始通过 OAuth 获取 Copilot session")
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	res, err := s.githubRequest(ctx, "/copilot_internal/v2/token", true)
@@ -118,7 +118,7 @@ func (s *Service) getSession(ctx context.Context) (session, error) {
 	if err := s.writeCacheUnlessCooling("session", cache); err != nil {
 		s.log(ctx, slog.LevelWarn, "写入磁盘 session 缓存失败", "error", s.redactString(err.Error()))
 	}
-	s.log(ctx, slog.LevelInfo, "Copilot session 获取成功", "expires_at", fresh.ExpiresAt, "api_host", fresh.API)
+	s.log(ctx, slog.LevelDebug, "Copilot session 获取成功", "expires_at", fresh.ExpiresAt, "api_host", fresh.API)
 	return fresh, nil
 }
 

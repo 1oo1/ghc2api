@@ -1,6 +1,6 @@
 # 配置、启动与日志
 
-代码：`cmd/ghc2api/config.go`、`configfile.go`、`main.go`、`logfile.go`；字段说明见根目录 `config.example.yaml`。
+配置与启动见 `cmd/ghc2api/config.go`、`configfile.go`、`main.go`、`logfile.go`，请求日志见 `internal/copilot/logging.go`，字段说明见根目录 `config.example.yaml`。
 
 ## 启动
 
@@ -99,9 +99,11 @@ dingding-user-ghcs:
 - `log_to_stderr: false` 时没有兜底：日志文件写入失败（如磁盘满），或单条记录超过 `log_max_size_mb`（`debug` 级别记录完整上游正文时可能发生）时，该记录会被丢弃，且不会输出到标准错误；默认的同时输出模式下标准错误仍有这些记录。
 - 单文件上限默认 10 MiB，保留 5 个备份；用 `log_max_size_mb`、`log_max_backups` 调整（备份数 `0` 表示不保留）。
 - 同一 `logs_path` 只应由一个进程使用。
-- `debug` 记录脱敏后的完整上游请求/响应正文，可能含提示词等业务数据；排障后应恢复 `info`。认证头、凭证字段、已知 token 会脱敏。
-- 只有鉴权失败（业务 `api_key`，或管理接口的控制台令牌/session 接口的 `management_key`，返回 401）的请求不输出"收到客户端请求"与"客户端请求处理完成"，只输出一条 WARN 告警，字段为 `method`、`path`（各自最多 256 字节，按 UTF-8 字符边界截断）与 `remote_addr`。其他请求（包括 `/healthz`、`/favicon.ico`、控制台页面，以及 ServeMux 自身产生的 405、404 与路径清理重定向）都输出这两条日志。
-- 日志中 `account` 为账号在当前列表中的下标，`user` 为用户名。
+- `info` 在请求结束时记录一条「客户端请求处理完成」摘要，含 `method`、`path`、`remote_addr`、`status`、`duration_ms`。账号池附带最后一次尝试的账号下标 `account` 和用户名 `user`（如有）。服务启停、配置与账号变更、会话新建绑定或切换账号、接受模型条款等事件仍单独记录。
+- 生成处理器校验请求体通过后，摘要附带 `model`。在进入处理器前返回的请求（例如无可用账号）没有此字段。模型名超过 256 字节时，日志中的 `model` 字段使用 `[OMITTED]`，不影响转发、客户端响应或 `debug` 正文。
+- 对 `/healthz`、`/v0/management/accounts`、`/v0/management/login/status` 的 GET 和 HEAD 请求，只有 HTTP 2xx 的完成摘要降到 `debug`。这些路径上的写操作和非 2xx 响应仍保留摘要。
+- `debug` 额外记录「收到客户端请求」及脱敏后的请求头、生成步骤、session 获取、模型列表刷新与查询、上游调用详情和完整请求与响应正文。认证头、凭证字段、已知 token 会脱敏，正文仍可能含提示词等业务数据。排障后应恢复 `info`。
+- 上游 HTTP 3xx、4xx 记 WARN，5xx 和网络请求失败记 ERROR。本地鉴权失败（返回 401）只记一条 WARN，含 `method`、`path`（各自最多 256 字节，按 UTF-8 字符边界截断）与 `remote_addr`，即使开启 `debug` 也不记录请求头或完成摘要。
 
 ## 文件权限
 

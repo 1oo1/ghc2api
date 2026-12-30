@@ -26,7 +26,7 @@ func (p *Pool) serveModels(w http.ResponseWriter, r *http.Request) {
 		tried[account] = true
 		res := p.queryModels(r, account)
 		if res.success() {
-			p.log(r.Context(), slog.LevelInfo, "模型列表已返回", "attempts", len(tried), "succeeded", true)
+			p.log(r.Context(), slog.LevelDebug, "模型列表已返回", "attempts", len(tried), "succeeded", true)
 			res.writeTo(w)
 			return
 		}

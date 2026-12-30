@@ -2,7 +2,7 @@ package copilot
 
 // 本文件覆盖鉴权与请求日志的关系：业务请求或管理接口鉴权失败（401）时只输出鉴权失败告警，
 // 不输出"收到客户端请求"与"客户端请求处理完成"；其余请求（鉴权通过、免鉴权路径、ServeMux 直接产生的管理路径响应）
-// 都输出完整的请求日志。
+// 在 Debug 级别下都输出完整的请求日志。
 
 import (
 	"bytes"
@@ -41,9 +41,9 @@ type securityLogCase struct {
 	wantRequestLogs bool
 }
 
-// securityJSONLogger 返回把 JSON 日志行写入 buf 的日志器，级别为 Info（包含 Warn）。
+// securityJSONLogger 启用 Debug，确保鉴权失败时连请求头等调试日志也不会写入。
 func securityJSONLogger(buf *bytes.Buffer) *slog.Logger {
-	return slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	return slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
 // newSecurityService 返回以 apiKey 构造的单账号 Service 的 HTTP 入口（不访问上游）。
@@ -188,6 +188,55 @@ func TestPoolRequestLogsFollowAuthorization(t *testing.T) {
 		{name: "management-authorized-keeps-request-logs", method: "GET", path: "/v0/management/accounts",
 			auth: "Bearer " + consoleTokenFor(securityMgmtKey), wantStatus: http.StatusOK, wantRequestLogs: true},
 	})
+}
+
+// 同一个 Handler 热切换级别。成功轮询只在 Debug 出现，失败和写操作仍有 INFO 摘要或鉴权告警。
+func TestPollingLogsFollowLiveLevel(t *testing.T) {
+	var logs bytes.Buffer
+	var level slog.LevelVar
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: &level}))
+	handler := newSecurityPool(securityAPIKey)(t, logger)
+	auth := "Bearer " + consoleTokenFor(securityMgmtKey)
+	for _, tc := range []securityLogCase{
+		{method: "GET", path: "/healthz", wantStatus: http.StatusOK},
+		{method: "HEAD", path: "/healthz", wantStatus: http.StatusOK},
+		{method: "GET", path: "/v0/management/accounts", auth: auth, wantStatus: http.StatusOK},
+	} {
+		for _, minimum := range []slog.Level{slog.LevelInfo, slog.LevelDebug, slog.LevelInfo} {
+			level.Set(minimum)
+			logs.Reset()
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, securityRequest(tc))
+			if w.Code != tc.wantStatus {
+				t.Fatalf("%s %s status=%d", tc.method, tc.path, w.Code)
+			}
+			tc.wantRequestLogs = minimum == slog.LevelDebug
+			assertSecurityLogs(t, logs.Bytes(), tc)
+			for _, entry := range jsonLogEntries(t, logs.Bytes()) {
+				if entry["level"] != "DEBUG" {
+					t.Errorf("%s %s 意外日志: %v", tc.method, tc.path, entry)
+				}
+			}
+		}
+	}
+	for _, tc := range []securityLogCase{
+		{method: "GET", path: "/v0/management/login/status", auth: auth, wantStatus: http.StatusNotFound},
+		{method: "GET", path: "/v0/management/accounts", wantStatus: http.StatusUnauthorized, wantAuthWarning: msgMgmtAuthFail},
+		{method: "POST", path: "/v0/management/accounts", auth: auth, wantStatus: http.StatusBadRequest},
+	} {
+		logs.Reset()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, securityRequest(tc))
+		entries := jsonLogEntries(t, logs.Bytes())
+		if w.Code != tc.wantStatus || len(entries) != 1 {
+			t.Fatalf("%s %s status=%d, logs=%s", tc.method, tc.path, w.Code, &logs)
+		}
+		if tc.wantAuthWarning != "" {
+			assertSecurityLogs(t, logs.Bytes(), tc)
+		} else if e := entries[0]; e["msg"] != msgRequestDone || e["level"] != "INFO" || e["status"] != float64(tc.wantStatus) {
+			t.Errorf("缺少失败请求摘要: %v", e)
+		}
+	}
 }
 
 // TestManagementMuxResponsesKeepRequestLogs 管理路径上由 ServeMux 直接产生的响应不经过鉴权（没有进入管理密钥校验），

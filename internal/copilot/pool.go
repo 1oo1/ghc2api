@@ -555,30 +555,32 @@ func writeNoAccount(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "没有可用的 GitHub Copilot 账号")
 }
 
-// accountContext 返回绑定了账号信息的请求上下文，之后经由 Service 输出的日志都会带 account 与 user 字段。
+// accountContext 为本次尝试的日志和最终的请求摘要绑定同一组账号字段。
 func (p *Pool) accountContext(ctx context.Context, account *poolAccount) context.Context {
-	logger := contextLogger(ctx, p.logger).With("account", p.indexOf(account))
+	fields := []any{"account", p.indexOf(account)}
 	if user := account.service.config.User; user != "" {
-		logger = logger.With("user", user)
+		fields = append(fields, "user", user)
 	}
-	return bindRequestLogger(ctx, logger)
+	if summary := summaryFromContext(ctx); summary != nil {
+		summary.account = fields
+	}
+	return bindRequestLogger(ctx, contextLogger(ctx, p.logger).With(fields...))
 }
 
 // log 输出 Pool 自身的请求级日志。路径等客户端可控字段用所有账号的密钥脱敏。
 func (p *Pool) log(ctx context.Context, level slog.Level, message string, args ...any) {
+	logger := contextLogger(ctx, p.logger)
+	if !logger.Enabled(ctx, level) {
+		return
+	}
+	services := p.services()
 	safe := append([]any(nil), args...)
 	for i := 1; i < len(safe); i += 2 {
-		safe[i] = p.redactLogValue(safe[i])
+		for _, service := range services {
+			safe[i] = service.redactLogValue(safe[i])
+		}
 	}
-	contextLogger(ctx, p.logger).Log(ctx, level, message, safe...)
-}
-
-// redactLogValue 依次用每个账号的 secret 脱敏同一个值，结果等价于取所有账号 secret 的并集。
-func (p *Pool) redactLogValue(value any) any {
-	for _, service := range p.services() {
-		value = service.redactLogValue(value)
-	}
-	return value
+	logger.Log(ctx, level, message, safe...)
 }
 
 // services 返回当前所有账号的 Service 快照，供不需要持有锁的操作使用。

@@ -410,6 +410,11 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		body = fitResponsesInput(body) // retryStaleItems 也使用修整后的请求体。
 	}
 	model := *request.Model
+	logModel := modelForLog(model)
+	if summary := summaryFromContext(r.Context()); summary != nil {
+		// 写完成摘要时该账号可能已被删除，先用当前账号的密钥脱敏。
+		summary.model = s.redactString(logModel)
+	}
 	body = omitBrokenImages(path, body)
 	// 先从原始 schema 识别自由值，再按顺序适配工具、形状、必填引用环和类型。
 	geminiChat := path == "/chat/completions" && geminiModel(model)
@@ -445,7 +450,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 	if geminiChat && vision {
 		body, _ = fitGeminiImages(body, s.imageCap(model))
 	}
-	s.log(r.Context(), slog.LevelInfo, "开始处理生成请求", "model", model, "upstream_path", path, "request_bytes", len(body))
+	s.log(r.Context(), slog.LevelDebug, "开始处理生成请求", "model", logModel, "upstream_path", path, "request_bytes", len(body))
 	current, err := s.getSession(r.Context())
 	if err != nil {
 		s.handleError(r.Context(), w, err)
@@ -459,13 +464,13 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 	if modelErr == nil {
 		endpoints := list.endpoints(model)
 		if endpoints == nil || !list.RestrictedTo[model].allows(s.modelTier.Load()) {
-			s.log(r.Context(), slog.LevelWarn, "所选模型不存在或当前账号不可用", "model", model)
+			s.log(r.Context(), slog.LevelWarn, "所选模型不存在或当前账号不可用", "model", logModel)
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("模型 %q 不存在或当前账号不可用", model))
 			return
 		}
 		if !slices.Contains(endpoints, path) {
 			s.log(r.Context(), slog.LevelWarn, "所选模型不支持当前 API 路径",
-				"model", model, "upstream_path", path)
+				"model", logModel, "upstream_path", path)
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("模型 %q 不支持 API 路径 %s", model, path))
 			return
 		}
@@ -534,7 +539,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		copyResponseHeaders(w.Header(), res.Header)
 		w.WriteHeader(res.StatusCode)
 		_, _ = w.Write(data)
-		s.log(r.Context(), slog.LevelWarn, "生成请求返回客户端错误", "status", res.StatusCode, "model", model)
+		s.log(r.Context(), slog.LevelWarn, "生成请求返回客户端错误", "status", res.StatusCode, "model", logModel)
 		return
 	}
 	if res.StatusCode/100 == 2 {
@@ -542,7 +547,7 @@ func (s *Service) handleGeneration(w http.ResponseWriter, r *http.Request, path 
 		s.unrefuse(model, refusedVersion)
 	}
 	s.log(r.Context(), apiStatusLogLevel(res.StatusCode), "生成响应开始返回客户端",
-		"status", res.StatusCode, "model", model)
+		"status", res.StatusCode, "model", logModel)
 	// 429 与其他错误的计数、冷却由 Pool 按写给客户端的状态码处理（见 cooldown.go）；这里原样流式透传。
 	streamResponse(upstreamCtx, cancelUpstream, w, res, path, restore, geminiFree)
 }
